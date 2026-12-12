@@ -2,19 +2,25 @@ package org.traccar.client.keepalive
 
 import android.content.Context
 import android.os.Process
+import android.provider.Settings
 import android.util.Log
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 /**
- * Root Shell 执行器，借鉴自 xinyi-relay 的 Root 执行核心。
- * 提供 su 检测、命令执行、OOM 分值锁定、系统 Doze/待机白名单注入以及独立的后台看门狗守护。
+ * Root Shell 执行器，借鉴自 xinyi-relay / magisk-xposed-kit 的 PermissionBridge 与
+ * SystemResurrectionCoordinator：
+ * - 独立后台线程排空子进程输出 (OutputDrain)，彻底避免管道缓冲写满死锁
+ * - 逐条执行白名单命令，单条失败不影响其余指令
+ * - 基于冒号精确切分合并无障碍服务列表，杜绝子串误判或覆盖其他已启用服务
+ * - 看门狗支持强停 STOPPED 态解除、按配置守护无障碍与自动补锁 OOM -1000
  */
 object RootShellExecutor {
 
     private const val TAG = "TraccarRootShell"
     private const val DEFAULT_TIMEOUT_SEC = 10L
+    private const val DRAIN_JOIN_MILLIS = 500L
 
     data class ShellResult(
         val exitCode: Int,
@@ -34,13 +40,14 @@ object RootShellExecutor {
     }
 
     /**
-     * 执行指定 Shell 提权命令
+     * 执行指定 Shell 提权命令（带独立 OutputDrain 线程，防止管道阻塞）
      */
     fun run(command: String, timeoutSec: Long = DEFAULT_TIMEOUT_SEC): ShellResult {
         return try {
             val process = ProcessBuilder("su", "-c", command)
                 .redirectErrorStream(true)
                 .start()
+            val drain = OutputDrain(process)
             val completed = process.waitFor(timeoutSec, TimeUnit.SECONDS)
             if (!completed) {
                 process.destroy()
@@ -50,7 +57,7 @@ object RootShellExecutor {
                 Log.w(TAG, "Command timed out: $command")
                 return ShellResult(exitCode = -2, output = "Timeout")
             }
-            val output = process.inputStream.bufferedReader().use { it.readText() }
+            val output = drain.await()
             ShellResult(exitCode = process.exitValue(), output = output)
         } catch (e: IOException) {
             Log.w(TAG, "Root execution failed for: $command, err: ${e.message}")
@@ -60,6 +67,22 @@ object RootShellExecutor {
             Log.w(TAG, "Root execution interrupted for: $command")
             ShellResult(exitCode = -1, output = "Interrupted")
         }
+    }
+
+    /**
+     * 逐条执行命令（参考 PermissionBridge.runRoot），单条命令失败不会跳过后续命令。
+     * @return 当且仅当所有命令均以退出码 0 完成时返回 true。
+     */
+    fun runCommands(commands: List<String>, timeoutSec: Long = DEFAULT_TIMEOUT_SEC): Boolean {
+        var allSucceeded = true
+        for (command in commands) {
+            val res = run(command, timeoutSec = timeoutSec)
+            if (!res.success) {
+                Log.w(TAG, "Root command failed (${res.exitCode}) for '$command': ${res.output}")
+                allSucceeded = false
+            }
+        }
+        return allSucceeded
     }
 
     /**
@@ -92,46 +115,74 @@ object RootShellExecutor {
     }
 
     /**
-     * 向系统级注入 Doze、AppOps、Standby 白名单
+     * 向系统级逐条注入 Doze、AppOps、精确闹钟与 Standby 活跃桶白名单
      */
     fun injectWhitelists(packageName: String): Boolean {
-        val script = """
-            dumpsys deviceidle whitelist +$packageName
-            cmd appops set $packageName RUN_IN_BACKGROUND allow
-            cmd appops set $packageName RUN_ANY_IN_BACKGROUND allow
-            am set-standby-bucket $packageName active
-            am set-inactive $packageName false
-        """.trimIndent()
-        val result = run(script, timeoutSec = 15)
-        Log.i(TAG, "injectWhitelists result: success=${result.success}, out=${result.output}")
-        return result.success
+        val commands = listOf(
+            "dumpsys deviceidle whitelist +$packageName",
+            "cmd appops set $packageName RUN_IN_BACKGROUND allow",
+            "cmd appops set $packageName RUN_ANY_IN_BACKGROUND allow",
+            "cmd appops set $packageName SCHEDULE_EXACT_ALARM allow",
+            "am set-standby-bucket $packageName active",
+            "am set-inactive $packageName false",
+        )
+        val ok = runCommands(commands, timeoutSec = 10)
+        Log.i(TAG, "injectWhitelists completed: allSucceeded=$ok")
+        return ok
     }
 
     /**
-     * 启动独立的 Root 看门狗守护脚本 (Detached nohup 运行)
+     * 启动独立的 Root 看门狗守护脚本 (Detached nohup 运行)。
+     * - 按配置守护无障碍服务（冒号精确边界匹配，避免子串误判）
+     * - 按配置定时补锁 OOM Score (-1000)
+     * - 进程退出或被强停时先解除 STOPPED 状态再唤醒服务（参考 SystemResurrectionCoordinator）
      */
-    fun startWatchdog(context: Context, packageName: String, intervalSeconds: Int = 30): Boolean {
+    fun startWatchdog(
+        context: Context,
+        packageName: String,
+        intervalSeconds: Int = 30,
+        guardAccessibility: Boolean = false,
+        lockOom: Boolean = false,
+    ): Boolean {
         stopWatchdog(packageName)
 
         val watchdogFile = File(context.filesDir, "traccar_watchdog.sh")
         val serviceComponent = "$packageName/org.traccar.client.keepalive.TraccarAccessibilityService"
+        val shortComponent = "$packageName/.keepalive.TraccarAccessibilityService"
+        val guardA11yFlag = if (guardAccessibility) "1" else "0"
+        val lockOomFlag = if (lockOom) "1" else "0"
+
         val scriptContent = """
             #!/system/bin/sh
+            GUARD_A11Y=$guardA11yFlag
+            LOCK_OOM=$lockOomFlag
             while true; do
-                # 1. 自动巡检并保证无障碍服务开启（防系统开机掉线）
-                SERVICES=$(settings get secure enabled_accessibility_services)
-                if [ -z "${'$'}SERVICES" ] || [ "${'$'}SERVICES" = "null" ]; then
-                    settings put secure enabled_accessibility_services "$serviceComponent"
-                    settings put secure accessibility_enabled 1
-                elif ! echo "${'$'}SERVICES" | grep -q "$serviceComponent"; then
-                    settings put secure enabled_accessibility_services "${'$'}SERVICES:$serviceComponent"
-                    settings put secure accessibility_enabled 1
+                if [ "${'$'}GUARD_A11Y" = "1" ]; then
+                    SERVICES=$(settings get secure enabled_accessibility_services)
+                    if [ -z "${'$'}SERVICES" ] || [ "${'$'}SERVICES" = "null" ]; then
+                        settings put secure enabled_accessibility_services "$serviceComponent"
+                        settings put secure accessibility_enabled 1
+                    else
+                        case ":${'$'}SERVICES:" in
+                            *":$serviceComponent:"*|*":$shortComponent:"*)
+                                ;;
+                            *)
+                                settings put secure enabled_accessibility_services "${'$'}SERVICES:$serviceComponent"
+                                settings put secure accessibility_enabled 1
+                                ;;
+                        esac
+                    fi
                 fi
 
-                # 2. 自动巡检进程存活状态，若异常退出则自动拉起
-                if ! pidof $packageName > /dev/null; then
-                    am start-foreground-service -n $packageName/.keepalive.KeepAliveWakeupService > /dev/null 2>&1
+                APP_PID=$(pidof $packageName)
+                if [ -z "${'$'}APP_PID" ]; then
+                    cmd package set-stopped-state --user 0 $packageName false > /dev/null 2>&1
+                    am start-foreground-service -n $packageName/.keepalive.KeepAliveWakeupService --es source watchdog > /dev/null 2>&1
                     am start -n $packageName/org.traccar.client.MainActivity --ez autostart true > /dev/null 2>&1
+                elif [ "${'$'}LOCK_OOM" = "1" ]; then
+                    for p in ${'$'}APP_PID; do
+                        echo -1000 > /proc/${'$'}p/oom_score_adj 2>/dev/null
+                    done
                 fi
                 sleep $intervalSeconds
             done
@@ -147,7 +198,7 @@ object RootShellExecutor {
 
         val launchCmd = "nohup sh ${watchdogFile.absolutePath} > /dev/null 2>&1 &"
         val result = run(launchCmd)
-        Log.i(TAG, "startWatchdog launched: ${result.success}")
+        Log.i(TAG, "startWatchdog launched: ${result.success}, guardA11y=$guardAccessibility, lockOom=$lockOom")
         return isWatchdogRunning(packageName)
     }
 
@@ -169,25 +220,79 @@ object RootShellExecutor {
     }
 
     /**
-     * 通过 Root 权限静默激活无障碍服务 (免手动跳转)
+     * 生成幂等且精确的无障碍服务启停命令（移植自 PermissionBridge.accessibilityCommands）。
+     * 通过按冒号切分逐项比对，保留其他已启用的无障碍服务。
      */
-    fun enableAccessibilityServiceViaRoot(packageName: String, serviceClass: String): Boolean {
+    fun buildAccessibilityCommands(
+        currentServices: String?,
+        component: String,
+        shortComponent: String? = null,
+        enable: Boolean = true,
+    ): List<String> {
+        val aliases = setOfNotNull(component, shortComponent)
+        val existing = currentServices
+            ?.takeIf { it.isNotBlank() && it != "null" }
+            ?.split(":")
+            ?.filter { it.isNotBlank() }
+            .orEmpty()
+        val alreadyPresent = existing.any { entry -> aliases.any { it.equals(entry, ignoreCase = true) } }
+        val next = if (enable) {
+            if (alreadyPresent) return emptyList()
+            existing + component
+        } else {
+            if (!alreadyPresent) return emptyList()
+            existing.filterNot { entry -> aliases.any { it.equals(entry, ignoreCase = true) } }
+        }
+        return buildList {
+            if (next.isEmpty()) {
+                add("settings delete secure enabled_accessibility_services")
+            } else {
+                add("settings put secure enabled_accessibility_services '${next.joinToString(":")}'")
+            }
+            if (enable) add("settings put secure accessibility_enabled 1")
+        }
+    }
+
+    /**
+     * 通过 Root 权限静默激活无障碍服务 (免手动跳转，保留其他已启用服务)
+     */
+    fun enableAccessibilityServiceViaRoot(
+        context: Context,
+        packageName: String,
+        serviceClass: String,
+    ): Boolean {
         val serviceComponent = "$packageName/$serviceClass"
-        val cmd = """
-            CURRENT_SERVICES=$(settings get secure enabled_accessibility_services)
-            if [ -z "${'$'}CURRENT_SERVICES" ] || [ "${'$'}CURRENT_SERVICES" = "null" ]; then
-                NEW_SERVICES="$serviceComponent"
-            elif echo "${'$'}CURRENT_SERVICES" | grep -q "$serviceComponent"; then
-                NEW_SERVICES="${'$'}CURRENT_SERVICES"
-            else
-                NEW_SERVICES="${'$'}CURRENT_SERVICES:$serviceComponent"
-            fi
-            settings put secure enabled_accessibility_services "${'$'}NEW_SERVICES"
-            settings put secure accessibility_enabled 1
-        """.trimIndent()
-        val result = run(cmd)
-        Log.i(TAG, "enableAccessibilityViaRoot result=${result.success}, out=${result.output}")
-        return result.success
+        val shortComponent = if (serviceClass.startsWith(packageName)) {
+            "$packageName/${serviceClass.removePrefix(packageName)}"
+        } else {
+            null
+        }
+        val currentServices = runCatching {
+            Settings.Secure.getString(
+                context.contentResolver,
+                Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+            )
+        }.getOrNull() ?: run("settings get secure enabled_accessibility_services").output.trim()
+
+        val commands = buildAccessibilityCommands(
+            currentServices = currentServices,
+            component = serviceComponent,
+            shortComponent = shortComponent,
+            enable = true,
+        )
+        if (commands.isEmpty()) {
+            val enabledFlag = runCatching {
+                Settings.Secure.getInt(context.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 0)
+            }.getOrDefault(0)
+            if (enabledFlag == 1) {
+                Log.i(TAG, "enableAccessibilityViaRoot: already enabled, skipping su round trip")
+                return true
+            }
+            return run("settings put secure accessibility_enabled 1").success
+        }
+        val ok = runCommands(commands)
+        Log.i(TAG, "enableAccessibilityViaRoot result=$ok")
+        return ok
     }
 
     /**
@@ -201,6 +306,33 @@ object RootShellExecutor {
         } catch (t: Throwable) {
             Log.w(TAG, "isLSPosedModuleEnabledInSystem failed: ${t.message}")
             false
+        }
+    }
+
+    /**
+     * 后台守护线程持续排空进程输出流，防止大量输出导致 waitFor 死锁（移植自 PermissionBridge.OutputDrain）。
+     */
+    private class OutputDrain(process: java.lang.Process) {
+        private val collected = StringBuilder()
+        private val thread = Thread {
+            runCatching {
+                process.inputStream.bufferedReader().use { reader ->
+                    val buffer = CharArray(1024)
+                    while (true) {
+                        val read = reader.read(buffer)
+                        if (read < 0) break
+                        synchronized(collected) { collected.append(buffer, 0, read) }
+                    }
+                }
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+
+        fun await(joinMillis: Long = DRAIN_JOIN_MILLIS): String {
+            runCatching { thread.join(joinMillis) }
+            return synchronized(collected) { collected.toString().trim() }
         }
     }
 }

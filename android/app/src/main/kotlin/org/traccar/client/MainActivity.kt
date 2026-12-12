@@ -6,26 +6,33 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import org.traccar.client.keepalive.KeepAliveManager
 
 class MainActivity : FlutterActivity() {
 
-    private val CHANNEL = "org.traccar.client/keepalive"
-    private val scope = CoroutineScope(Dispatchers.Main)
+    private val channelName = "org.traccar.client/keepalive"
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // 启动时自动初始化保活状态（如 OOM 锁与看门狗）
+        // 启动时自动初始化保活状态（如 OOM 锁、Xposed 配置同步与看门狗）
         scope.launch {
             KeepAliveManager.onAppStart(applicationContext)
         }
     }
 
+    override fun onDestroy() {
+        scope.cancel()
+        super.onDestroy()
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
 
-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, CHANNEL).setMethodCallHandler { call, result ->
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, channelName).setMethodCallHandler { call, result ->
             when (call.method) {
                 "getStatus" -> {
                     scope.launch {
@@ -38,6 +45,7 @@ class MainActivity : FlutterActivity() {
                     }
                 }
                 "applySettings" -> {
+                    @Suppress("UNCHECKED_CAST")
                     val settings = call.arguments as? Map<String, Any> ?: emptyMap()
                     scope.launch {
                         try {

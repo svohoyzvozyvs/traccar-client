@@ -6,6 +6,7 @@ import android.content.Intent
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
 /**
@@ -27,11 +28,12 @@ class KeepAliveBootReceiver : BroadcastReceiver() {
             action == "android.intent.action.QUICKBOOT_POWERON" ||
             action == "com.htc.intent.action.QUICKBOOT_POWERON"
         ) {
+            val appContext = context.applicationContext
             val pendingResult = goAsync()
-            CoroutineScope(Dispatchers.IO).launch {
+            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
                 try {
                     Log.i(TAG, "System boot completed. Initializing KeepAlive policies...")
-                    KeepAliveManager.onAppStart(context.applicationContext)
+                    KeepAliveManager.onAppStart(appContext)
                 } catch (t: Throwable) {
                     Log.e(TAG, "Error in KeepAliveBootReceiver onAppStart: ${t.message}")
                 } finally {

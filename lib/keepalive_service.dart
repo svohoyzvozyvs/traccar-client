@@ -13,6 +13,9 @@ class KeepAliveStatus {
   final bool rootWhitelistConfigured;
   final bool rootWatchdogConfigured;
   final bool accessibilityConfigured;
+  final bool xposedOomAdjConfigured;
+  final bool xposedAntiKillConfigured;
+  final bool xposedStandbyBypassConfigured;
 
   KeepAliveStatus({
     this.hasRoot = false,
@@ -25,6 +28,9 @@ class KeepAliveStatus {
     this.rootWhitelistConfigured = false,
     this.rootWatchdogConfigured = false,
     this.accessibilityConfigured = false,
+    this.xposedOomAdjConfigured = true,
+    this.xposedAntiKillConfigured = true,
+    this.xposedStandbyBypassConfigured = true,
   });
 
   factory KeepAliveStatus.fromMap(Map<dynamic, dynamic> map) {
@@ -39,6 +45,9 @@ class KeepAliveStatus {
       rootWhitelistConfigured: map['rootWhitelistConfigured'] == true,
       rootWatchdogConfigured: map['rootWatchdogConfigured'] == true,
       accessibilityConfigured: map['accessibilityConfigured'] == true,
+      xposedOomAdjConfigured: map['xposedOomAdjConfigured'] != false,
+      xposedAntiKillConfigured: map['xposedAntiKillConfigured'] != false,
+      xposedStandbyBypassConfigured: map['xposedStandbyBypassConfigured'] != false,
     );
   }
 }
@@ -67,6 +76,9 @@ class KeepAliveService {
     bool? rootWhitelist,
     bool? rootWatchdog,
     bool? accessibility,
+    bool? xposedOomAdj,
+    bool? xposedAntiKill,
+    bool? xposedStandbyBypass,
   }) async {
     if (!isSupported) return KeepAliveStatus();
     final args = <String, dynamic>{};
@@ -74,6 +86,9 @@ class KeepAliveService {
     if (rootWhitelist != null) args['rootWhitelist'] = rootWhitelist;
     if (rootWatchdog != null) args['rootWatchdog'] = rootWatchdog;
     if (accessibility != null) args['accessibility'] = accessibility;
+    if (xposedOomAdj != null) args['xposedOomAdj'] = xposedOomAdj;
+    if (xposedAntiKill != null) args['xposedAntiKill'] = xposedAntiKill;
+    if (xposedStandbyBypass != null) args['xposedStandbyBypass'] = xposedStandbyBypass;
 
     try {
       final res = await _channel.invokeMethod<Map<dynamic, dynamic>>('applySettings', args);

@@ -1,6 +1,6 @@
 import 'dart:io';
 
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:traccar_client/keepalive_service.dart';
 
 class KeepAliveScreen extends StatefulWidget {
@@ -52,12 +52,12 @@ class _KeepAliveScreenState extends State<KeepAliveScreen> with WidgetsBindingOb
 
     if (_status.isXposedActive) {
       title = 'LSPosed 系统级免死模式';
-      subtitle = '已挂载至 system_server，享有系统级 OomAdjuster 优先级锁定与防杀保护';
+      subtitle = '已挂载至 system_server，支持 OomAdjuster 优先级提权、活体防杀拦截与待机桶/空闲绕过';
       icon = Icons.verified_user;
       color = Colors.deepPurple;
     } else if (_status.hasRoot) {
       title = 'Root 特权级增强模式';
-      subtitle = '已获取 Root (su) 权限，支持 Linux OOM -1000 锁死、系统待机白名单与独立看门狗';
+      subtitle = '已获取 Root (su) 权限，支持 Linux OOM -1000 锁死、系统待机白名单与强停恢复看门狗';
       icon = Icons.security;
       color = Colors.teal;
     } else {
@@ -121,7 +121,7 @@ class _KeepAliveScreenState extends State<KeepAliveScreen> with WidgetsBindingOb
             title: const Text('专用无障碍服务锚定'),
             subtitle: Text(
               _status.isAccessibilityActive
-                  ? '已启用并连接。配备【开机自动恢复 + 独立看门狗 30 秒定时巡检】，即使被系统管家意外关闭也能秒级自动重新使能。'
+                  ? '已启用并连接。后台协程心跳保活，搭配 Root 看门狗可在掉线时精确合并恢复且不覆盖其他无障碍服务。'
                   : '未启用。利用 Android 框架在无障碍服务异常退出后自动拉起的特性进行托底保活。',
             ),
             value: _status.isAccessibilityActive,
@@ -157,6 +157,7 @@ class _KeepAliveScreenState extends State<KeepAliveScreen> with WidgetsBindingOb
                 }
                 await KeepAliveService.openAccessibilitySettings();
               } else {
+                await KeepAliveService.applySettings(accessibility: false);
                 await KeepAliveService.openAccessibilitySettings();
               }
             },
@@ -166,7 +167,7 @@ class _KeepAliveScreenState extends State<KeepAliveScreen> with WidgetsBindingOb
             subtitle: Text(
               _status.isIgnoringBatteryOptimizations
                   ? '已加入电池优化白名单，息屏后系统不会强行冻结网络与唤醒。'
-                  : '未开启，息屏待机状态下可能被系统 Doze 机制对齐限制定位。点击申请。',
+                  : '未开启，息屏待机状态下可能被系统 Doze 机制限制定位。点击申请。',
             ),
             trailing: _status.isIgnoringBatteryOptimizations
                 ? const Icon(Icons.check_circle, color: Colors.green)
@@ -217,7 +218,7 @@ class _KeepAliveScreenState extends State<KeepAliveScreen> with WidgetsBindingOb
             const Padding(
               padding: EdgeInsets.fromLTRB(16, 0, 16, 16),
               child: Text(
-                '当前设备未授予或不具备 Root 权限。Root 专属能力（OOM 锁死、系统待机白名单、看门狗）需 Magisk / KernelSU / APatch 授权后可用。',
+                '当前设备未授予或不具备 Root 权限。Root 专属能力（OOM 锁死、系统待机白名单、强停恢复看门狗）需 Magisk / KernelSU / APatch 授权后可用。',
                 style: TextStyle(fontSize: 13, color: Colors.grey),
               ),
             )
@@ -236,7 +237,7 @@ class _KeepAliveScreenState extends State<KeepAliveScreen> with WidgetsBindingOb
             SwitchListTile(
               title: const Text('Doze 与待机限制底层放行'),
               subtitle: const Text(
-                '通过 dumpsys 和 cmd appops 深度注放：放行后台运行限制、强制将应用设置为 Active 活跃桶并加入休眠白名单。',
+                '逐条注入 DeviceIdle 白名单、AppOps 后台与精确闹钟放行，并将应用强制设为 Active 活跃桶（单条失败不阻断其余项）。',
               ),
               value: _status.rootWhitelistConfigured,
               onChanged: (bool val) async {
@@ -247,7 +248,7 @@ class _KeepAliveScreenState extends State<KeepAliveScreen> with WidgetsBindingOb
             SwitchListTile(
               title: const Text('独立 Root 看门狗守护进程'),
               subtitle: Text(
-                '在后台运行脱离前台的独立 nohup Shell 守护脚本，当 Traccar Client 遭遇意外退出或强杀时秒级自动重新拉起。\n看门狗当前状态: ${_status.isWatchdogRunning ? '运行中 (已防护)' : '未运行'}',
+                '在后台运行脱离前台的独立 Shell 守护脚本：遭遇意外退出或强停时自动解除 STOPPED 状态并拉起进程，按需定时补锁 OOM 与守护无障碍。\n看门狗当前状态: ${_status.isWatchdogRunning ? '运行中 (已防护)' : '未运行'}',
               ),
               value: _status.rootWatchdogConfigured,
               onChanged: (bool val) async {
@@ -262,44 +263,86 @@ class _KeepAliveScreenState extends State<KeepAliveScreen> with WidgetsBindingOb
   }
 
   Widget _buildXposedSection() {
+    final active = _status.isXposedActive;
     return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+            child: Row(
               children: [
                 const Text(
-                  'LSPosed / Xposed 系统级免死钩子',
+                  'LSPosed / Xposed 系统级保活钩子',
                   style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
                 ),
                 const SizedBox(width: 8),
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                   decoration: BoxDecoration(
-                    color: _status.isXposedActive ? Colors.deepPurple.withValues(alpha: 0.15) : Colors.grey.withValues(alpha: 0.2),
+                    color: active ? Colors.deepPurple.withValues(alpha: 0.15) : Colors.grey.withValues(alpha: 0.2),
                     borderRadius: BorderRadius.circular(4),
                   ),
                   child: Text(
-                    _status.isXposedActive ? '已激活' : '未激活',
+                    active ? '已激活' : '未激活',
                     style: TextStyle(
                       fontSize: 11,
-                      color: _status.isXposedActive ? Colors.deepPurple : Colors.grey[700],
+                      color: active ? Colors.deepPurple : Colors.grey[700],
                     ),
                   ),
                 ),
               ],
             ),
-            const SizedBox(height: 8),
-            Text(
-              _status.isXposedActive
-                  ? '✅ LSPosed 模块已在作用域中生效！已挂载至 system_server，提供 OomAdjuster 优先级锁定与 AMS 杀进程信号拦截防护。'
-                  : '如需启用终极防杀能力，请在 LSPosed 管理器中启用【Traccar Client】模块，并将作用域勾选为【系统框架 (android)】。重启后即可自动激活。',
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: Text(
+              active
+                  ? 'LSPosed 模块已生效。基于精确方法描述符挂载至 system_server，支持以下独立开关控制：'
+                  : '如需启用系统级防杀能力，请在 LSPosed 管理器中启用【Traccar Client】模块，并将作用域勾选为【系统框架 (android)】后重启。',
               style: Theme.of(context).textTheme.bodySmall,
             ),
-          ],
-        ),
+          ),
+          SwitchListTile(
+            title: const Text('OomAdjuster 优先级钩子'),
+            subtitle: const Text(
+              '在 system_server 中将本进程 mCurAdj 提升至前台级别（兼容 Android 17 psc.OomAdjuster 与传统版本，不降级已有 -1000 锁）。',
+            ),
+            value: _status.xposedOomAdjConfigured && active,
+            onChanged: active
+                ? (bool val) async {
+                    await KeepAliveService.applySettings(xposedOomAdj: val);
+                    _refreshStatus();
+                  }
+                : null,
+          ),
+          SwitchListTile(
+            title: const Text('AMS / ProcessList 自动防杀钩子'),
+            subtitle: const Text(
+              '拦截 ProcessRecord.killLocked 活体进程自动清理、ProcessList.killPackageProcessesLSP（MIUI/HyperOS）及 killBackgroundProcesses。',
+            ),
+            value: _status.xposedAntiKillConfigured && active,
+            onChanged: active
+                ? (bool val) async {
+                    await KeepAliveService.applySettings(xposedAntiKill: val);
+                    _refreshStatus();
+                  }
+                : null,
+          ),
+          SwitchListTile(
+            title: const Text('待机桶与强制空闲绕过'),
+            subtitle: const Text(
+              '拦截 AppStandbyController.setAppStandbyBucket 多重载及 setAppIdleAsync / forceIdleState，仅提升受限桶而不降级 EXEMPTED。',
+            ),
+            value: _status.xposedStandbyBypassConfigured && active,
+            onChanged: active
+                ? (bool val) async {
+                    await KeepAliveService.applySettings(xposedStandbyBypass: val);
+                    _refreshStatus();
+                  }
+                : null,
+          ),
+        ],
       ),
     );
   }

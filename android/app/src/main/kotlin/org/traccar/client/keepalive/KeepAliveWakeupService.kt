@@ -9,11 +9,18 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 /**
  * 静默唤醒服务，负责在被看门狗唤醒时提供前台承接并复活主链路。
  */
 class KeepAliveWakeupService : Service() {
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate() {
         super.onCreate()
@@ -53,14 +60,22 @@ class KeepAliveWakeupService : Service() {
         val source = intent?.getStringExtra("source") ?: "unknown"
         Log.d(TAG, "KeepAliveWakeupService triggered by: $source")
 
-        // 如果开启了 Root，在此处再次确保 OOM Score 锁定为 -1000
-        if (KeepAliveManager.isRootOomLockEnabled(this)) {
-            RootShellExecutor.lockOomScoreAdj()
+        val appContext = applicationContext
+        serviceScope.launch {
+            try {
+                KeepAliveManager.onAppStart(appContext)
+            } catch (t: Throwable) {
+                Log.w(TAG, "KeepAliveWakeupService onAppStart error: ${t.message}")
+            } finally {
+                stopSelfResult(startId)
+            }
         }
-
-        // 短暂拉起后可自然结束自身前台（避免多重前台通知）
-        stopSelf()
         return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        serviceScope.cancel()
+        super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

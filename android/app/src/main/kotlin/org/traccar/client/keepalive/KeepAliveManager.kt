@@ -1,5 +1,6 @@
 package org.traccar.client.keepalive
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
@@ -11,13 +12,15 @@ import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.traccar.client.xposed.TraccarXposedEntry
 
 /**
- * 保活中枢管理器，统一协调 Root 模式、无障碍模式与应用层策略。
+ * 保活中枢管理器，统一协调 Root 模式、Xposed 系统级钩子、无障碍模式与应用层策略。
  */
 object KeepAliveManager {
 
@@ -28,11 +31,44 @@ object KeepAliveManager {
     const val KEY_ROOT_WHITELIST = "keepalive_root_whitelist"
     const val KEY_ROOT_WATCHDOG = "keepalive_root_watchdog"
     const val KEY_ACCESSIBILITY = "keepalive_accessibility"
+    const val KEY_XPOSED_OOM_ADJ = TraccarXposedEntry.KEY_XPOSED_OOM_ADJ
+    const val KEY_XPOSED_ANTI_KILL = TraccarXposedEntry.KEY_XPOSED_ANTI_KILL
+    const val KEY_XPOSED_STANDBY_BYPASS = TraccarXposedEntry.KEY_XPOSED_STANDBY_BYPASS
 
+    private val managerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var accessibilityGuardJob: Job? = null
 
     private fun getPrefs(context: Context): SharedPreferences {
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    }
+
+    /**
+     * 供 LSPosed New XSharedPreferences (xposedsharedprefs=true) 读取的共享配置。
+     * 未注入 LSPosed 时系统会拦截 MODE_WORLD_READABLE 并抛出 SecurityException，此时静默回退。
+     */
+    @SuppressLint("WorldReadableFiles")
+    @Suppress("DEPRECATION")
+    private fun syncXposedPrefs(
+        context: Context,
+        oomAdj: Boolean,
+        antiKill: Boolean,
+        standbyBypass: Boolean,
+    ) {
+        try {
+            val xPrefs = context.getSharedPreferences(
+                TraccarXposedEntry.XPOSED_PREFS_NAME,
+                Context.MODE_WORLD_READABLE,
+            )
+            xPrefs.edit()
+                .putBoolean(KEY_XPOSED_OOM_ADJ, oomAdj)
+                .putBoolean(KEY_XPOSED_ANTI_KILL, antiKill)
+                .putBoolean(KEY_XPOSED_STANDBY_BYPASS, standbyBypass)
+                .apply()
+        } catch (e: SecurityException) {
+            Log.d(TAG, "MODE_WORLD_READABLE unavailable (LSPosed not hooked into self): ${e.message}")
+        } catch (t: Throwable) {
+            Log.w(TAG, "syncXposedPrefs failed: ${t.message}")
+        }
     }
 
     fun isRootOomLockEnabled(context: Context): Boolean {
@@ -48,23 +84,38 @@ object KeepAliveManager {
         val watchdog = prefs.getBoolean(KEY_ROOT_WATCHDOG, false)
         val accessibility = prefs.getBoolean(KEY_ACCESSIBILITY, false)
 
-        if (oomLock && RootShellExecutor.canUseRoot()) {
+        syncXposedPrefs(
+            context = context,
+            oomAdj = prefs.getBoolean(KEY_XPOSED_OOM_ADJ, true),
+            antiKill = prefs.getBoolean(KEY_XPOSED_ANTI_KILL, true),
+            standbyBypass = prefs.getBoolean(KEY_XPOSED_STANDBY_BYPASS, true),
+        )
+
+        val hasRoot = if (oomLock || watchdog || accessibility) RootShellExecutor.canUseRoot() else false
+
+        if (oomLock && hasRoot) {
             RootShellExecutor.lockOomScoreAdj()
         }
 
-        if (watchdog && RootShellExecutor.canUseRoot()) {
+        if (watchdog && hasRoot) {
             if (!RootShellExecutor.isWatchdogRunning(context.packageName)) {
-                RootShellExecutor.startWatchdog(context, context.packageName)
+                RootShellExecutor.startWatchdog(
+                    context = context,
+                    packageName = context.packageName,
+                    guardAccessibility = accessibility,
+                    lockOom = oomLock,
+                )
             }
         }
 
         if (accessibility) {
-            // 开机/启动时如果配置了无障碍保活，且无障碍服务当前未连接，若有 Root 则立即恢复
-            if (!TraccarAccessibilityService.isAccessibilityEnabled(context) && RootShellExecutor.canUseRoot()) {
+            if (!TraccarAccessibilityService.isAccessibilityEnabled(context) && hasRoot) {
                 Log.i(TAG, "onAppStart: accessibility was disconnected, restoring via Root...")
                 RootShellExecutor.enableAccessibilityServiceViaRoot(
-                    context.packageName,
-                    TraccarAccessibilityService::class.java.canonicalName ?: "${context.packageName}.keepalive.TraccarAccessibilityService"
+                    context = context,
+                    packageName = context.packageName,
+                    serviceClass = TraccarAccessibilityService::class.java.canonicalName
+                        ?: "${context.packageName}.keepalive.TraccarAccessibilityService",
                 )
             }
             startPeriodicAccessibilityGuard(context)
@@ -76,24 +127,31 @@ object KeepAliveManager {
      */
     fun startPeriodicAccessibilityGuard(context: Context) {
         if (accessibilityGuardJob?.isActive == true) return
-        accessibilityGuardJob = CoroutineScope(Dispatchers.IO).launch {
+        val appContext = context.applicationContext
+        accessibilityGuardJob = managerScope.launch {
             Log.i(TAG, "Periodic accessibility guard started.")
             while (isActive) {
                 delay(30_000L)
-                val prefs = getPrefs(context)
+                val prefs = getPrefs(appContext)
                 val configured = prefs.getBoolean(KEY_ACCESSIBILITY, false)
-                if (configured) {
-                    val isAlive = TraccarAccessibilityService.isAccessibilityEnabled(context)
-                    if (!isAlive && RootShellExecutor.canUseRoot()) {
-                        Log.w(TAG, "Periodic guard detected accessibility service was dropped, auto restoring via Root...")
-                        RootShellExecutor.enableAccessibilityServiceViaRoot(
-                            context.packageName,
-                            TraccarAccessibilityService::class.java.canonicalName ?: "${context.packageName}.keepalive.TraccarAccessibilityService"
-                        )
-                    }
+                if (!configured) break
+                val isAlive = TraccarAccessibilityService.isAccessibilityEnabled(appContext)
+                if (!isAlive && RootShellExecutor.canUseRoot()) {
+                    Log.w(TAG, "Periodic guard detected accessibility service was dropped, auto restoring via Root...")
+                    RootShellExecutor.enableAccessibilityServiceViaRoot(
+                        context = appContext,
+                        packageName = appContext.packageName,
+                        serviceClass = TraccarAccessibilityService::class.java.canonicalName
+                            ?: "${appContext.packageName}.keepalive.TraccarAccessibilityService",
+                    )
                 }
             }
         }
+    }
+
+    fun stopPeriodicAccessibilityGuard() {
+        accessibilityGuardJob?.cancel()
+        accessibilityGuardJob = null
     }
 
     /**
@@ -105,11 +163,15 @@ object KeepAliveManager {
         val oomAdj = RootShellExecutor.getOomScoreAdj()
         val watchdogRunning = if (hasRoot) RootShellExecutor.isWatchdogRunning(context.packageName) else false
         val accessibilityActive = TraccarAccessibilityService.isAccessibilityEnabled(context)
-        val xposedActive = XposedState.checkActive() || 
+        val xposedActive = XposedState.checkActive() ||
             (hasRoot && RootShellExecutor.isLSPosedModuleEnabledInSystem(context.packageName))
         val batteryIgnored = isIgnoringBatteryOptimizations(context)
 
-        Log.i(TAG, "KeepAlive getStatus: isXposedActive=$xposedActive, oomScoreAdj=$oomAdj, watchdog=$watchdogRunning, accessibility=$accessibilityActive, hasRoot=$hasRoot")
+        Log.i(
+            TAG,
+            "KeepAlive getStatus: isXposedActive=$xposedActive, oomScoreAdj=$oomAdj, " +
+                "watchdog=$watchdogRunning, accessibility=$accessibilityActive, hasRoot=$hasRoot",
+        )
 
         mapOf(
             "hasRoot" to hasRoot,
@@ -122,6 +184,9 @@ object KeepAliveManager {
             "rootWhitelistConfigured" to prefs.getBoolean(KEY_ROOT_WHITELIST, false),
             "rootWatchdogConfigured" to prefs.getBoolean(KEY_ROOT_WATCHDOG, false),
             "accessibilityConfigured" to prefs.getBoolean(KEY_ACCESSIBILITY, false),
+            "xposedOomAdjConfigured" to prefs.getBoolean(KEY_XPOSED_OOM_ADJ, true),
+            "xposedAntiKillConfigured" to prefs.getBoolean(KEY_XPOSED_ANTI_KILL, true),
+            "xposedStandbyBypassConfigured" to prefs.getBoolean(KEY_XPOSED_STANDBY_BYPASS, true),
         )
     }
 
@@ -132,10 +197,20 @@ object KeepAliveManager {
         val prefs = getPrefs(context)
         val editor = prefs.edit()
 
+        var oomLock = prefs.getBoolean(KEY_ROOT_OOM_LOCK, false)
+        var watchdog = prefs.getBoolean(KEY_ROOT_WATCHDOG, false)
+        var accessibility = prefs.getBoolean(KEY_ACCESSIBILITY, false)
+        var xposedOomAdj = prefs.getBoolean(KEY_XPOSED_OOM_ADJ, true)
+        var xposedAntiKill = prefs.getBoolean(KEY_XPOSED_ANTI_KILL, true)
+        var xposedStandbyBypass = prefs.getBoolean(KEY_XPOSED_STANDBY_BYPASS, true)
+        var watchdogConfigChanged = false
+        var xposedConfigChanged = false
+
         if (settings.containsKey("rootOomLock")) {
-            val enabled = settings["rootOomLock"] as? Boolean ?: false
-            editor.putBoolean(KEY_ROOT_OOM_LOCK, enabled)
-            if (enabled && RootShellExecutor.canUseRoot()) {
+            oomLock = settings["rootOomLock"] as? Boolean ?: false
+            editor.putBoolean(KEY_ROOT_OOM_LOCK, oomLock)
+            watchdogConfigChanged = true
+            if (oomLock && RootShellExecutor.canUseRoot()) {
                 RootShellExecutor.lockOomScoreAdj()
             }
         }
@@ -148,25 +223,60 @@ object KeepAliveManager {
             }
         }
 
-        if (settings.containsKey("rootWatchdog")) {
-            val enabled = settings["rootWatchdog"] as? Boolean ?: false
-            editor.putBoolean(KEY_ROOT_WATCHDOG, enabled)
-            if (enabled && RootShellExecutor.canUseRoot()) {
-                RootShellExecutor.startWatchdog(context, context.packageName)
+        if (settings.containsKey("accessibility")) {
+            accessibility = settings["accessibility"] as? Boolean ?: false
+            editor.putBoolean(KEY_ACCESSIBILITY, accessibility)
+            watchdogConfigChanged = true
+            if (accessibility) {
+                startPeriodicAccessibilityGuard(context)
             } else {
+                stopPeriodicAccessibilityGuard()
+            }
+        }
+
+        if (settings.containsKey("rootWatchdog")) {
+            watchdog = settings["rootWatchdog"] as? Boolean ?: false
+            editor.putBoolean(KEY_ROOT_WATCHDOG, watchdog)
+            watchdogConfigChanged = true
+        }
+
+        if (settings.containsKey("xposedOomAdj")) {
+            xposedOomAdj = settings["xposedOomAdj"] as? Boolean ?: true
+            editor.putBoolean(KEY_XPOSED_OOM_ADJ, xposedOomAdj)
+            xposedConfigChanged = true
+        }
+
+        if (settings.containsKey("xposedAntiKill")) {
+            xposedAntiKill = settings["xposedAntiKill"] as? Boolean ?: true
+            editor.putBoolean(KEY_XPOSED_ANTI_KILL, xposedAntiKill)
+            xposedConfigChanged = true
+        }
+
+        if (settings.containsKey("xposedStandbyBypass")) {
+            xposedStandbyBypass = settings["xposedStandbyBypass"] as? Boolean ?: true
+            editor.putBoolean(KEY_XPOSED_STANDBY_BYPASS, xposedStandbyBypass)
+            xposedConfigChanged = true
+        }
+
+        editor.apply()
+
+        if (xposedConfigChanged) {
+            syncXposedPrefs(context, xposedOomAdj, xposedAntiKill, xposedStandbyBypass)
+        }
+
+        if (watchdogConfigChanged) {
+            if (watchdog && RootShellExecutor.canUseRoot()) {
+                RootShellExecutor.startWatchdog(
+                    context = context,
+                    packageName = context.packageName,
+                    guardAccessibility = accessibility,
+                    lockOom = oomLock,
+                )
+            } else if (!watchdog) {
                 RootShellExecutor.stopWatchdog(context.packageName)
             }
         }
 
-        if (settings.containsKey("accessibility")) {
-            val enabled = settings["accessibility"] as? Boolean ?: false
-            editor.putBoolean(KEY_ACCESSIBILITY, enabled)
-            if (enabled) {
-                startPeriodicAccessibilityGuard(context)
-            }
-        }
-
-        editor.apply()
         getStatus(context)
     }
 
@@ -218,10 +328,19 @@ object KeepAliveManager {
     suspend fun enableAccessibilityViaRoot(context: Context): Boolean = withContext(Dispatchers.IO) {
         if (!RootShellExecutor.canUseRoot()) return@withContext false
         val serviceClass = TraccarAccessibilityService::class.java.canonicalName ?: return@withContext false
-        val ok = RootShellExecutor.enableAccessibilityServiceViaRoot(context.packageName, serviceClass)
+        val ok = RootShellExecutor.enableAccessibilityServiceViaRoot(context, context.packageName, serviceClass)
         if (ok) {
-            getPrefs(context).edit().putBoolean(KEY_ACCESSIBILITY, true).apply()
+            val prefs = getPrefs(context)
+            prefs.edit().putBoolean(KEY_ACCESSIBILITY, true).apply()
             startPeriodicAccessibilityGuard(context)
+            if (prefs.getBoolean(KEY_ROOT_WATCHDOG, false)) {
+                RootShellExecutor.startWatchdog(
+                    context = context,
+                    packageName = context.packageName,
+                    guardAccessibility = true,
+                    lockOom = prefs.getBoolean(KEY_ROOT_OOM_LOCK, false),
+                )
+            }
         }
         ok
     }
