@@ -1,6 +1,5 @@
 package org.traccar.client.keepalive
 
-import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
@@ -20,7 +19,7 @@ import kotlinx.coroutines.withContext
 import org.traccar.client.xposed.TraccarXposedEntry
 
 /**
- * 保活中枢管理器，统一协调 Root 模式、Xposed 系统级钩子、无障碍模式与应用层策略。
+ * 保活中枢管理器，统一协调 Root 模式、LibXposed 系统级钩子、无障碍模式与应用层策略。
  */
 object KeepAliveManager {
 
@@ -42,33 +41,27 @@ object KeepAliveManager {
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     }
 
-    /**
-     * 供 LSPosed New XSharedPreferences (xposedsharedprefs=true) 读取的共享配置。
-     * 未注入 LSPosed 时系统会拦截 MODE_WORLD_READABLE 并抛出 SecurityException，此时静默回退。
-     */
-    @SuppressLint("WorldReadableFiles")
-    @Suppress("DEPRECATION")
+    private fun ensureXposedServiceRegistered(context: Context) {
+        val appContext = context.applicationContext
+        XposedState.register { boundService ->
+            val prefs = getPrefs(appContext)
+            XposedState.syncRemotePrefs(
+                oomAdj = prefs.getBoolean(KEY_XPOSED_OOM_ADJ, true),
+                antiKill = prefs.getBoolean(KEY_XPOSED_ANTI_KILL, true),
+                standbyBypass = prefs.getBoolean(KEY_XPOSED_STANDBY_BYPASS, true),
+                targetService = boundService,
+            )
+        }
+    }
+
     private fun syncXposedPrefs(
         context: Context,
         oomAdj: Boolean,
         antiKill: Boolean,
         standbyBypass: Boolean,
     ) {
-        try {
-            val xPrefs = context.getSharedPreferences(
-                TraccarXposedEntry.XPOSED_PREFS_NAME,
-                Context.MODE_WORLD_READABLE,
-            )
-            xPrefs.edit()
-                .putBoolean(KEY_XPOSED_OOM_ADJ, oomAdj)
-                .putBoolean(KEY_XPOSED_ANTI_KILL, antiKill)
-                .putBoolean(KEY_XPOSED_STANDBY_BYPASS, standbyBypass)
-                .apply()
-        } catch (e: SecurityException) {
-            Log.d(TAG, "MODE_WORLD_READABLE unavailable (LSPosed not hooked into self): ${e.message}")
-        } catch (t: Throwable) {
-            Log.w(TAG, "syncXposedPrefs failed: ${t.message}")
-        }
+        ensureXposedServiceRegistered(context)
+        XposedState.syncRemotePrefs(oomAdj, antiKill, standbyBypass)
     }
 
     fun isRootOomLockEnabled(context: Context): Boolean {
@@ -79,6 +72,8 @@ object KeepAliveManager {
      * 应用启动或系统开机时初始化保活策略（如果有配置则自动生效并恢复）
      */
     suspend fun onAppStart(context: Context) = withContext(Dispatchers.IO) {
+        ensureXposedServiceRegistered(context)
+
         val prefs = getPrefs(context)
         val oomLock = prefs.getBoolean(KEY_ROOT_OOM_LOCK, false)
         val watchdog = prefs.getBoolean(KEY_ROOT_WATCHDOG, false)
@@ -158,6 +153,8 @@ object KeepAliveManager {
      * 采集当前系统的保活全量状态数据返回给 Flutter 端
      */
     suspend fun getStatus(context: Context): Map<String, Any?> = withContext(Dispatchers.IO) {
+        ensureXposedServiceRegistered(context)
+
         val prefs = getPrefs(context)
         val hasRoot = RootShellExecutor.canUseRoot()
         val oomAdj = RootShellExecutor.getOomScoreAdj()
@@ -169,8 +166,8 @@ object KeepAliveManager {
 
         Log.i(
             TAG,
-            "KeepAlive getStatus: isXposedActive=$xposedActive, oomScoreAdj=$oomAdj, " +
-                "watchdog=$watchdogRunning, accessibility=$accessibilityActive, hasRoot=$hasRoot",
+            "KeepAlive getStatus: isXposedActive=$xposedActive (serviceBound=${XposedState.checkActive()}), " +
+                "oomScoreAdj=$oomAdj, watchdog=$watchdogRunning, accessibility=$accessibilityActive, hasRoot=$hasRoot",
         )
 
         mapOf(

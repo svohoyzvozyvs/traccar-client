@@ -2,154 +2,172 @@ package org.traccar.client.xposed
 
 import android.content.SharedPreferences
 import android.util.Log
-import de.robv.android.xposed.IXposedHookLoadPackage
-import de.robv.android.xposed.XC_MethodHook
-import de.robv.android.xposed.XposedBridge
-import de.robv.android.xposed.XposedHelpers
-import de.robv.android.xposed.callbacks.XC_LoadPackage
+import io.github.libxposed.api.XposedInterface
+import io.github.libxposed.api.XposedModule
+import io.github.libxposed.api.XposedModuleInterface.HotReloadedParam
+import io.github.libxposed.api.XposedModuleInterface.HotReloadingParam
+import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
+import io.github.libxposed.api.XposedModuleInterface.PackageLoadedParam
+import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
+import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam
+import java.lang.reflect.Executable
 import java.lang.reflect.Method
+import java.lang.reflect.Modifier
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Traccar Client LSPosed / Xposed 系统级保活核心入口。
+ * Traccar Client 现代 LibXposed API 102 系统级保活核心入口（对齐 xinyi-relay 规范）。
  *
- * 架构与规则同步自 xinyi-relay / magisk-xposed-kit 的保活钩子设计：
- * 1. 目标包自身 (org.traccar.client)：打桩标记激活状态，供 Flutter UI 和保活中枢展示。
- * 2. 系统服务进程 (android / system / system_server)：
- *    - OOM_APPLY: 兼容 Android 17 (psc.OomAdjuster) 与传统 OomAdjuster.applyOomAdjLSP
- *    - KILL_GUARD: ProcessRecord.killLocked 活体映射校验 + 仅拦截自动杀进程 (reason=13)
- *    - PACKAGE_KILL_GUARD: ProcessList.killPackageProcessesLSP 拦截 MIUI/HyperOS 后台清理
- *    - STANDBY_BUCKET / STANDBY_IDLE / STANDBY_FORCE_IDLE: AppStandbyController 多重载精确匹配
- *    - 兼容兜底: ActivityManagerService.killBackgroundProcesses
+ * 在 system_server 中挂载以下保活能力：
+ * - OOM_APPLY: 兼容 Android 17 (psc.OomAdjuster) 与传统 OomAdjuster.applyOomAdjLSP
+ * - KILL_GUARD: ProcessRecord.killLocked 活体映射校验 + 仅拦截自动杀进程 (reason=13)
+ * - PACKAGE_KILL_GUARD: ProcessList.killPackageProcessesLSP 拦截 MIUI/HyperOS 后台清理
+ * - STANDBY_BUCKET / STANDBY_IDLE / STANDBY_FORCE_IDLE: AppStandbyController 多重载精确匹配
+ * - 兼容兜底: ActivityManagerService.killBackgroundProcesses
  *
- * Doze 豁免不在此处 Hook（避免破坏系统全局 DeviceIdle 状态机），而是通过系统真实白名单注入。
+ * 开关状态通过 LibXposed 原生 RemotePreferences (getRemotePreferences) 实时同步。
  */
-class TraccarXposedEntry : IXposedHookLoadPackage {
+class TraccarXposedEntry : XposedModule {
+
+    @Suppress("unused", "UnusedParameter")
+    constructor(xposed: XposedInterface, loadedParam: ModuleLoadedParam) : super()
+    constructor() : super()
 
     private val platform = KeepAlivePlatformAdapter(TARGET_PACKAGE)
     private val lastLogAt = ConcurrentHashMap<String, Long>()
     private val systemHooksInstalled = AtomicBoolean(false)
+    private val pendingOldHooksById = ConcurrentHashMap<String, XposedInterface.HookHandle>()
 
     @Volatile
-    private var cachedXPrefs: SharedPreferences? = null
+    private var processName: String = "unknown"
 
     @Volatile
-    private var xPrefsInitAttempted: Boolean = false
+    private var cachedRemotePrefs: SharedPreferences? = null
 
     @Volatile
-    private var lastFlagsReloadAt: Long = 0L
-
-    @Volatile
-    private var cachedFlags: KeepAliveFlags = KeepAliveFlags(
-        ready = true,
-        oomAdj = true,
-        antiKill = true,
-        standbyBypass = true,
-    )
+    private var remotePrefsInitAttempted: Boolean = false
 
     companion object {
         private const val TAG = "TraccarXposed"
+        private const val MIN_LIBXPOSED_API_VERSION = 102
         const val TARGET_PACKAGE = "org.traccar.client"
-        const val XPOSED_PREFS_NAME = "traccar_xposed_keepalive_prefs"
+        const val REMOTE_PREFS_GROUP = "traccar_keepalive"
         const val KEY_XPOSED_OOM_ADJ = "xposed_oom_adj"
         const val KEY_XPOSED_ANTI_KILL = "xposed_anti_kill"
         const val KEY_XPOSED_STANDBY_BYPASS = "xposed_standby_bypass"
 
         private const val LOG_INTERVAL_MS = 60_000L
-        private const val FLAGS_RELOAD_INTERVAL_MS = 2_000L
 
-        // MIUI/HyperOS may surface system_server under multiple package/process names.
         private val SYSTEM_PACKAGES = setOf("android", "system")
         private val SYSTEM_PROCESSES = setOf("system", "android", "system_server")
+    }
 
-        @JvmStatic
-        @Volatile
-        var isModuleActive: Boolean = false
+    override fun onModuleLoaded(param: ModuleLoadedParam) {
+        if (apiVersion < MIN_LIBXPOSED_API_VERSION) return
+        processName = if (param.isSystemServer) "android" else param.processName
+        logInfo("onModuleLoaded api=$apiVersion process=$processName framework=$frameworkName($frameworkVersionCode)")
+    }
 
-        @JvmStatic
-        fun checkActive(): Boolean {
-            return isModuleActive
+    override fun onSystemServerStarting(param: SystemServerStartingParam) {
+        if (apiVersion < MIN_LIBXPOSED_API_VERSION) return
+        if (systemHooksInstalled.compareAndSet(false, true)) {
+            installSystemServerHooks(param.classLoader)
         }
     }
 
-    override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
-        val packageName = lpparam.packageName ?: return
+    override fun onPackageLoaded(param: PackageLoadedParam) {
+        if (apiVersion < MIN_LIBXPOSED_API_VERSION) return
+        if (param.packageName !in SYSTEM_PACKAGES) return
+        if (processName !in SYSTEM_PROCESSES) return
+        val cl = runCatching {
+            param.javaClass.getMethod("getDefaultClassLoader").invoke(param) as? ClassLoader
+        }.getOrNull() ?: return
+        if (systemHooksInstalled.compareAndSet(false, true)) {
+            installSystemServerHooks(cl)
+        }
+    }
 
-        if (packageName == TARGET_PACKAGE) {
-            isModuleActive = true
-            try {
-                XposedHelpers.findAndHookMethod(
-                    "org.traccar.client.keepalive.XposedState",
-                    lpparam.classLoader,
-                    "checkActive",
-                    object : XC_MethodHook() {
-                        override fun beforeHookedMethod(param: MethodHookParam) {
-                            param.result = true
-                        }
-                    },
-                )
-                Log.i(TAG, "LSPosed active hook applied to XposedState in $TARGET_PACKAGE.")
-            } catch (t: Throwable) {
-                Log.w(TAG, "Failed to hook checkActive in self process: ${t.message}")
+    override fun onPackageReady(param: PackageReadyParam) {
+        if (apiVersion < MIN_LIBXPOSED_API_VERSION) return
+        if (param.packageName !in SYSTEM_PACKAGES) return
+        if (processName !in SYSTEM_PROCESSES) return
+        if (systemHooksInstalled.compareAndSet(false, true)) {
+            installSystemServerHooks(param.classLoader)
+        }
+    }
+
+    override fun onHotReloading(param: HotReloadingParam): Boolean {
+        return true
+    }
+
+    override fun onHotReloaded(param: HotReloadedParam) {
+        if (apiVersion < MIN_LIBXPOSED_API_VERSION) return
+        @Suppress("USELESS_ELVIS")
+        val oldHandles = param.oldHookHandles ?: emptyList()
+        pendingOldHooksById.clear()
+        oldHandles.forEach { handle ->
+            handle.id?.takeIf { it.isNotBlank() }?.let { id ->
+                pendingOldHooksById[id] = handle
             }
-            return
         }
+        val classLoader = resolveSystemServerClassLoader(oldHandles)
+        if (classLoader != null) {
+            systemHooksInstalled.set(true)
+            installSystemServerHooks(classLoader)
+        }
+        pendingOldHooksById.values.forEach { stale ->
+            runCatching { stale.unhook() }
+        }
+        pendingOldHooksById.clear()
+        logInfo("onHotReloaded completed")
+    }
 
-        val processName = lpparam.processName
-        val isSystemServer = packageName in SYSTEM_PACKAGES &&
-            (processName.isNullOrBlank() || processName in SYSTEM_PROCESSES)
-        if (isSystemServer && systemHooksInstalled.compareAndSet(false, true)) {
-            installSystemServerHooks(lpparam.classLoader)
-        }
+    private fun resolveSystemServerClassLoader(oldHandles: List<XposedInterface.HookHandle>): ClassLoader? {
+        oldHandles.firstNotNullOfOrNull { handle ->
+            runCatching { handle.executable.declaringClass.classLoader }.getOrNull()
+        }?.let { return it }
+        return runCatching {
+            Class.forName("com.android.server.am.ActivityManagerService").classLoader
+        }.getOrNull()
     }
 
     private fun currentFlags(): KeepAliveFlags {
-        val now = System.currentTimeMillis()
-        if (now - lastFlagsReloadAt < FLAGS_RELOAD_INTERVAL_MS) {
-            return cachedFlags
+        val prefs = getOrCreateRemotePrefs()
+        if (prefs == null) {
+            return KeepAliveFlags(
+                ready = true,
+                oomAdj = true,
+                antiKill = true,
+                standbyBypass = true,
+            )
         }
-        lastFlagsReloadAt = now
-
-        val prefs = getOrCreateXSharedPreferences()
-        if (prefs != null) {
-            runCatching {
-                val hasChangedMethod = prefs.javaClass.methods.firstOrNull {
-                    it.name == "hasFileChanged" && it.parameterTypes.isEmpty()
-                }
-                val reloadMethod = prefs.javaClass.methods.firstOrNull {
-                    it.name == "reload" && it.parameterTypes.isEmpty()
-                }
-                val changed = (hasChangedMethod?.invoke(prefs) as? Boolean) ?: true
-                if (changed) {
-                    reloadMethod?.invoke(prefs)
-                }
-                cachedFlags = KeepAliveFlags(
-                    ready = true,
-                    oomAdj = prefs.getBoolean(KEY_XPOSED_OOM_ADJ, true),
-                    antiKill = prefs.getBoolean(KEY_XPOSED_ANTI_KILL, true),
-                    standbyBypass = prefs.getBoolean(KEY_XPOSED_STANDBY_BYPASS, true),
-                )
-            }.onFailure { error ->
-                logRateLimited("prefs_read_err", "KeepAliveHook pref read fallback: ${error.message}")
-            }
+        return runCatching {
+            KeepAliveFlags(
+                ready = true,
+                oomAdj = prefs.getBoolean(KEY_XPOSED_OOM_ADJ, true),
+                antiKill = prefs.getBoolean(KEY_XPOSED_ANTI_KILL, true),
+                standbyBypass = prefs.getBoolean(KEY_XPOSED_STANDBY_BYPASS, true),
+            )
+        }.getOrElse { error ->
+            logRateLimited("prefs_read_err", "remote prefs read fallback: ${error.message}")
+            KeepAliveFlags(ready = true, oomAdj = true, antiKill = true, standbyBypass = true)
         }
-        return cachedFlags
     }
 
-    private fun getOrCreateXSharedPreferences(): SharedPreferences? {
-        if (xPrefsInitAttempted) return cachedXPrefs
-        xPrefsInitAttempted = true
-        cachedXPrefs = runCatching {
-            val clazz = Class.forName("de.robv.android.xposed.XSharedPreferences")
-            val ctor = clazz.getConstructor(String::class.java, String::class.java)
-            ctor.newInstance(TARGET_PACKAGE, XPOSED_PREFS_NAME) as? SharedPreferences
+    private fun getOrCreateRemotePrefs(): SharedPreferences? {
+        if (remotePrefsInitAttempted) return cachedRemotePrefs
+        remotePrefsInitAttempted = true
+        cachedRemotePrefs = runCatching {
+            getRemotePreferences(REMOTE_PREFS_GROUP)
+        }.onFailure { error ->
+            logWarn("getRemotePreferences unavailable: ${error.message}")
         }.getOrNull()
-        return cachedXPrefs
+        return cachedRemotePrefs
     }
 
     private fun installSystemServerHooks(classLoader: ClassLoader) {
-        XposedBridge.log("$TAG: loading in system_server; target=$TARGET_PACKAGE")
+        logInfo("loading in system_server; target=$TARGET_PACKAGE")
         hookOomAdjuster(classLoader)
         hookKillProcess(classLoader)
         hookPackageKill(classLoader)
@@ -161,30 +179,23 @@ class TraccarXposedEntry : IXposedHookLoadPackage {
 
     private fun hookOomAdjuster(classLoader: ClassLoader) {
         val owner = resolveOomOwner(classLoader) ?: run {
-            Log.d(TAG, "skip OOM_APPLY: no supported OomAdjuster target")
+            logWarn("skip OOM_APPLY: no supported OomAdjuster target")
             return
         }
         val targets = KeepAliveHookTargets.oomApply.filter { it.shape.owner == owner.name }
         val resolved = resolveTarget(KeepAliveCapability.OOM_APPLY, owner, targets) ?: return
-        hookResolvedMethod(
-            owner = owner,
-            method = resolved.method,
-            hook = object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    val record = param.args.getOrNull(0) ?: return
-                    if (platform.adjustOomAdj(record, currentFlags())) {
-                        logRateLimited("oom_adjust", "updated OomAdjuster process state for $TARGET_PACKAGE")
-                    }
-                }
-            },
-        )
+        installHook("traccar:oom_apply", resolved.method) { chain ->
+            val record = chain.args.getOrNull(0)
+            if (record != null && platform.adjustOomAdj(record, currentFlags())) {
+                logRateLimited("oom_adjust", "updated OomAdjuster process state for $TARGET_PACKAGE")
+            }
+            chain.proceed()
+        }
     }
 
     private fun resolveOomOwner(classLoader: ClassLoader): Class<*>? {
         return KeepAliveHookTargets.oomApplyOwners.firstNotNullOfOrNull { className ->
-            runCatching { Class.forName(className, false, classLoader) }
-                .onFailure { Log.d(TAG, "skip oom target $className: ${it.message}") }
-                .getOrNull()
+            runCatching { Class.forName(className, false, classLoader) }.getOrNull()
         }
     }
 
@@ -197,40 +208,36 @@ class TraccarXposedEntry : IXposedHookLoadPackage {
                 ?: return
             val reasonIndex = requireNotNull(resolved.target.valueIndex)
             val subReasonIndex = requireNotNull(resolved.target.secondaryValueIndex)
-            hookResolvedMethod(
-                owner = owner,
-                method = resolved.method,
-                hook = object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        val record = param.thisObject ?: return
-                        val flags = currentFlags()
-                        if (!flags.ready || !flags.antiKill) return
-                        val mappings = platform.activeRecordMappings(record)
-                        val reason = param.args.getOrNull(reasonIndex) as? Int
-                        val subReason = param.args.getOrNull(subReasonIndex) as? Int
-                        if (
-                            KeepAlivePolicy.shouldSuppressKill(
-                                enabled = flags.ready,
-                                target = flags.antiKill,
-                                targetProcess = TARGET_PACKAGE,
-                                processName = mappings.processName,
-                                reason = reason,
-                                subReason = subReason,
-                                nameMapping = mappings.nameCurrent,
-                                pidMapping = mappings.pidCurrent,
-                            )
-                        ) {
-                            param.result = null
-                            logRateLimited(
-                                "kill_guard",
-                                "suppressed automatic kill for $TARGET_PACKAGE reason=$reason subReason=$subReason",
-                            )
-                        }
+            installHook("traccar:kill_guard", resolved.method) { chain ->
+                val record = chain.thisObject
+                val flags = currentFlags()
+                if (record != null && flags.ready && flags.antiKill) {
+                    val mappings = platform.activeRecordMappings(record)
+                    val reason = chain.args.getOrNull(reasonIndex) as? Int
+                    val subReason = chain.args.getOrNull(subReasonIndex) as? Int
+                    if (
+                        KeepAlivePolicy.shouldSuppressKill(
+                            enabled = flags.ready,
+                            target = flags.antiKill,
+                            targetProcess = TARGET_PACKAGE,
+                            processName = mappings.processName,
+                            reason = reason,
+                            subReason = subReason,
+                            nameMapping = mappings.nameCurrent,
+                            pidMapping = mappings.pidCurrent,
+                        )
+                    ) {
+                        logRateLimited(
+                            "kill_guard",
+                            "suppressed automatic kill for $TARGET_PACKAGE reason=$reason subReason=$subReason",
+                        )
+                        return@installHook null
                     }
-                },
-            )
+                }
+                chain.proceed()
+            }
         }.onFailure {
-            Log.w(TAG, "failed to hook ProcessRecord.killLocked: ${it.message}")
+            logWarn("failed to hook ProcessRecord.killLocked: ${it.message}")
         }
     }
 
@@ -247,42 +254,38 @@ class TraccarXposedEntry : IXposedHookLoadPackage {
             val packageIndex = requireNotNull(resolved.target.packageIndex)
             val reasonIndex = requireNotNull(resolved.target.valueIndex)
             val subReasonIndex = requireNotNull(resolved.target.secondaryValueIndex)
-            hookResolvedMethod(
-                owner = owner,
-                method = resolved.method,
-                hook = object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        val flags = currentFlags()
-                        if (!flags.ready || !flags.antiKill) return
-                        val packageName = param.args.getOrNull(packageIndex) as? String
-                        val reason = param.args.getOrNull(reasonIndex) as? Int
-                        val subReason = param.args.getOrNull(subReasonIndex) as? Int
-                        if (
-                            KeepAlivePolicy.shouldSuppressPackageKill(
-                                enabled = flags.ready,
-                                target = flags.antiKill,
-                                targetPackage = TARGET_PACKAGE,
-                                packageName = packageName,
-                                reason = reason,
-                                subReason = subReason,
-                                callerWillRestart = param.args.getOrNull(4) as? Boolean,
-                                doit = param.args.getOrNull(6) as? Boolean,
-                                evenPersistent = param.args.getOrNull(7) as? Boolean,
-                                setRemoved = param.args.getOrNull(8) as? Boolean,
-                                uninstalling = param.args.getOrNull(9) as? Boolean,
-                            )
-                        ) {
-                            param.result = false
-                            logRateLimited(
-                                "package_kill_guard",
-                                "suppressed automatic package kill for $TARGET_PACKAGE reason=$reason subReason=$subReason",
-                            )
-                        }
+            installHook("traccar:package_kill_guard", resolved.method) { chain ->
+                val flags = currentFlags()
+                if (flags.ready && flags.antiKill) {
+                    val packageName = chain.args.getOrNull(packageIndex) as? String
+                    val reason = chain.args.getOrNull(reasonIndex) as? Int
+                    val subReason = chain.args.getOrNull(subReasonIndex) as? Int
+                    if (
+                        KeepAlivePolicy.shouldSuppressPackageKill(
+                            enabled = flags.ready,
+                            target = flags.antiKill,
+                            targetPackage = TARGET_PACKAGE,
+                            packageName = packageName,
+                            reason = reason,
+                            subReason = subReason,
+                            callerWillRestart = chain.args.getOrNull(4) as? Boolean,
+                            doit = chain.args.getOrNull(6) as? Boolean,
+                            evenPersistent = chain.args.getOrNull(7) as? Boolean,
+                            setRemoved = chain.args.getOrNull(8) as? Boolean,
+                            uninstalling = chain.args.getOrNull(9) as? Boolean,
+                        )
+                    ) {
+                        logRateLimited(
+                            "package_kill_guard",
+                            "suppressed automatic package kill for $TARGET_PACKAGE reason=$reason subReason=$subReason",
+                        )
+                        return@installHook false
                     }
-                },
-            )
+                }
+                chain.proceed()
+            }
         }.onFailure {
-            Log.w(TAG, "failed to hook ProcessList.killPackageProcessesLSP: ${it.message}")
+            logWarn("failed to hook ProcessList.killPackageProcessesLSP: ${it.message}")
         }
     }
 
@@ -290,29 +293,27 @@ class TraccarXposedEntry : IXposedHookLoadPackage {
 
     private fun hookKillBackgroundProcessesFallback(classLoader: ClassLoader) {
         runCatching {
-            XposedHelpers.findAndHookMethod(
-                "com.android.server.am.ActivityManagerService",
-                classLoader,
-                "killBackgroundProcesses",
-                String::class.java,
-                Int::class.javaPrimitiveType,
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        val flags = currentFlags()
-                        if (!flags.ready || !flags.antiKill) return
-                        val pkg = param.args.getOrNull(0) as? String
-                        if (pkg == TARGET_PACKAGE) {
-                            param.result = null
-                            logRateLimited(
-                                "kill_bg_fallback",
-                                "intercepted AMS.killBackgroundProcesses for $TARGET_PACKAGE",
-                            )
-                        }
+            val owner = Class.forName("com.android.server.am.ActivityManagerService", false, classLoader)
+            val method = owner.declaredMethods.firstOrNull {
+                it.name == "killBackgroundProcesses" &&
+                    it.parameterTypes.contentEquals(arrayOf(String::class.java, Int::class.javaPrimitiveType))
+            } ?: return
+            installHook("traccar:kill_bg_fallback", method) { chain ->
+                val flags = currentFlags()
+                if (flags.ready && flags.antiKill) {
+                    val pkg = chain.args.getOrNull(0) as? String
+                    if (pkg == TARGET_PACKAGE) {
+                        logRateLimited(
+                            "kill_bg_fallback",
+                            "intercepted AMS.killBackgroundProcesses for $TARGET_PACKAGE",
+                        )
+                        return@installHook null
                     }
-                },
-            )
+                }
+                chain.proceed()
+            }
         }.onFailure {
-            Log.d(TAG, "killBackgroundProcesses hook skipped: ${it.message}")
+            logWarn("killBackgroundProcesses hook skipped: ${it.message}")
         }
     }
 
@@ -321,70 +322,72 @@ class TraccarXposedEntry : IXposedHookLoadPackage {
     private fun hookAppStandbyController(classLoader: ClassLoader) {
         runCatching {
             val owner = Class.forName("com.android.server.usage.AppStandbyController", false, classLoader)
-            KeepAliveHookTargets.standbyBucket.forEach { target ->
-                hookStandbyBucketTarget(owner, target)
+            KeepAliveHookTargets.standbyBucket.forEachIndexed { idx, target ->
+                hookStandbyBucketTarget(owner, target, idx)
             }
-            hookIdleEntry(owner, KeepAliveHookTargets.appIdle)
-            hookIdleEntry(owner, KeepAliveHookTargets.forceIdle)
+            hookIdleEntry(owner, KeepAliveHookTargets.appIdle, "traccar:standby_idle")
+            hookIdleEntry(owner, KeepAliveHookTargets.forceIdle, "traccar:standby_force_idle")
         }.onFailure {
-            Log.w(TAG, "failed to hook AppStandbyController: ${it.message}")
+            logWarn("failed to hook AppStandbyController: ${it.message}")
         }
     }
 
-    private fun hookStandbyBucketTarget(owner: Class<*>, target: IndexedHookTarget) {
+    private fun hookStandbyBucketTarget(owner: Class<*>, target: IndexedHookTarget, index: Int) {
         val resolved = resolveTarget(target.capability, owner, listOf(target)) ?: return
         val packageIndex = requireNotNull(resolved.target.packageIndex)
         val bucketIndex = requireNotNull(resolved.target.valueIndex)
-        hookResolvedMethod(
-            owner = owner,
-            method = resolved.method,
-            hook = object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    val packageName = param.args.getOrNull(packageIndex) as? String ?: return
-                    val currentBucket = param.args.getOrNull(bucketIndex) as? Int ?: return
-                    val flags = currentFlags()
-                    val targetBucket = KeepAlivePolicy.desiredStandbyBucket(
-                        enabled = flags.ready,
-                        target = flags.standbyBypass,
-                        targetPackage = TARGET_PACKAGE,
-                        packageName = packageName,
-                        currentBucket = currentBucket,
-                    ) ?: return
-                    param.args[bucketIndex] = targetBucket
+        installHook("traccar:standby_bucket_$index", resolved.method) { chain ->
+            val packageName = chain.args.getOrNull(packageIndex) as? String
+            val currentBucket = chain.args.getOrNull(bucketIndex) as? Int
+            if (packageName != null && currentBucket != null) {
+                val flags = currentFlags()
+                val targetBucket = KeepAlivePolicy.desiredStandbyBucket(
+                    enabled = flags.ready,
+                    target = flags.standbyBypass,
+                    targetPackage = TARGET_PACKAGE,
+                    packageName = packageName,
+                    currentBucket = currentBucket,
+                )
+                if (targetBucket != null) {
+                    val updatedArgs = chain.args.toTypedArray()
+                    updatedArgs[bucketIndex] = targetBucket
                     logRateLimited(
                         "standby_bucket",
                         "promoted $TARGET_PACKAGE standby bucket to ACTIVE from $currentBucket",
                     )
+                    return@installHook chain.proceed(updatedArgs)
                 }
-            },
-        )
+            }
+            chain.proceed()
+        }
     }
 
-    private fun hookIdleEntry(owner: Class<*>, targets: List<IndexedHookTarget>) {
+    private fun hookIdleEntry(owner: Class<*>, targets: List<IndexedHookTarget>, hookId: String) {
         val capability = targets.single().capability
         val resolved = resolveTarget(capability, owner, targets) ?: return
         val packageIndex = requireNotNull(resolved.target.packageIndex)
         val idleIndex = requireNotNull(resolved.target.valueIndex)
-        hookResolvedMethod(
-            owner = owner,
-            method = resolved.method,
-            hook = object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    val packageName = param.args.getOrNull(packageIndex) as? String ?: return
-                    val idle = param.args.getOrNull(idleIndex) as? Boolean ?: return
-                    val flags = currentFlags()
-                    val targetIdle = KeepAlivePolicy.desiredIdleState(
-                        enabled = flags.ready,
-                        target = flags.standbyBypass,
-                        targetPackage = TARGET_PACKAGE,
-                        packageName = packageName,
-                        idle = idle,
-                    ) ?: return
-                    param.args[idleIndex] = targetIdle
+        installHook(hookId, resolved.method) { chain ->
+            val packageName = chain.args.getOrNull(packageIndex) as? String
+            val idle = chain.args.getOrNull(idleIndex) as? Boolean
+            if (packageName != null && idle != null) {
+                val flags = currentFlags()
+                val targetIdle = KeepAlivePolicy.desiredIdleState(
+                    enabled = flags.ready,
+                    target = flags.standbyBypass,
+                    targetPackage = TARGET_PACKAGE,
+                    packageName = packageName,
+                    idle = idle,
+                )
+                if (targetIdle != null) {
+                    val updatedArgs = chain.args.toTypedArray()
+                    updatedArgs[idleIndex] = targetIdle
                     logRateLimited("${capability}_idle", "kept $TARGET_PACKAGE out of forced app idle")
+                    return@installHook chain.proceed(updatedArgs)
                 }
-            },
-        )
+            }
+            chain.proceed()
+        }
     }
 
     // ── Shared helpers ───────────────────────────────────────────────────────
@@ -397,33 +400,51 @@ class TraccarXposedEntry : IXposedHookLoadPackage {
         return when (val resolution = KeepAliveHookTargets.resolve(owner, targets)) {
             is MethodResolution.Resolved<Method> -> {
                 resolution.method.isAccessible = true
-                XposedBridge.log("$TAG: hook $capability installed ${KeepAliveHookTargets.describe(resolution.target)}")
+                logInfo("hook $capability installed ${KeepAliveHookTargets.describe(resolution.target)}")
                 resolution
             }
-            MethodResolution.Missing -> {
-                Log.d(TAG, "hook $capability unavailable: exact descriptor missing on ${owner.name}")
-                null
-            }
+            MethodResolution.Missing -> null
             is MethodResolution.Ambiguous<*> -> {
-                Log.w(TAG, "hook $capability unavailable: ${resolution.candidates.size} descriptors matched")
+                logWarn("hook $capability unavailable: ${resolution.candidates.size} descriptors matched")
                 null
             }
         }
     }
 
-    private fun hookResolvedMethod(owner: Class<*>, method: Method, hook: XC_MethodHook) {
-        val paramTypes = method.parameterTypes
-        val paramsAndCallback = Array<Any>(paramTypes.size + 1) { index ->
-            if (index < paramTypes.size) paramTypes[index] else hook
+    private fun installHook(
+        hookId: String,
+        method: Method,
+        block: (XposedInterface.Chain) -> Any?,
+    ) {
+        if (Modifier.isAbstract(method.modifiers) || Modifier.isNative(method.modifiers)) return
+        method.isAccessible = true
+        val hooker = object : XposedInterface.Hooker {
+            override fun intercept(chain: XposedInterface.Chain): Any? = block(chain)
         }
-        XposedHelpers.findAndHookMethod(owner, method.name, *paramsAndCallback)
+        val executable: Executable = method
+        val oldHandle = pendingOldHooksById.remove(hookId)
+        if (oldHandle != null) {
+            oldHandle.replaceHook(hooker)
+        } else {
+            hook(executable).setId(hookId).intercept(hooker)
+        }
+    }
+
+    private fun logInfo(message: String) {
+        runCatching { log(Log.INFO, TAG, message) }
+            .onFailure { Log.i(TAG, message) }
+    }
+
+    private fun logWarn(message: String) {
+        runCatching { log(Log.WARN, TAG, message) }
+            .onFailure { Log.w(TAG, message) }
     }
 
     private fun logRateLimited(key: String, message: String) {
         val now = System.currentTimeMillis()
         val previous = lastLogAt.put(key, now)
         if (previous == null || now - previous >= LOG_INTERVAL_MS) {
-            XposedBridge.log("$TAG: $message")
+            logInfo(message)
         }
     }
 }

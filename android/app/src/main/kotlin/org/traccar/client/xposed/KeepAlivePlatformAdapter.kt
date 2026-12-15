@@ -1,6 +1,6 @@
 package org.traccar.client.xposed
 
-import de.robv.android.xposed.XposedHelpers
+import java.lang.reflect.Field
 
 /** Field values read off a live ProcessRecord to ensure stale records are never spared. */
 data class ActiveRecordMappings(
@@ -10,7 +10,7 @@ data class ActiveRecordMappings(
 )
 
 /**
- * Reflective bridge between the Xposed keep-alive hook and Android framework ProcessRecord.
+ * Pure reflective bridge between the LibXposed keep-alive hook and Android framework ProcessRecord.
  * All access is guarded so layout changes degrade to "no override" rather than crashing system_server.
  * Ported from xinyi-relay / magisk-xposed-kit keepalive module.
  */
@@ -22,9 +22,9 @@ class KeepAlivePlatformAdapter(
         val processName = processName(record)
         // Android 17 moved OomAdjuster and ProcessRecordInternal into the psc package and
         // flattened mCurAdj onto the record. Older releases keep mCurAdj inside mState.
-        val state = runCatching { XposedHelpers.getObjectField(record, "mState") }.getOrNull()
+        val state = runCatching { getObjectField(record, "mState") }.getOrNull()
         val stateOwner = state ?: record
-        val currentAdj = XposedHelpers.getIntField(stateOwner, "mCurAdj")
+        val currentAdj = getIntField(stateOwner, "mCurAdj") ?: return@runCatching false
         val desiredAdj = KeepAlivePolicy.desiredOomAdj(
             enabled = flags.ready,
             target = flags.oomAdj,
@@ -32,16 +32,15 @@ class KeepAlivePlatformAdapter(
             processName = processName,
             currentAdj = currentAdj,
         ) ?: return@runCatching false
-        XposedHelpers.setIntField(stateOwner, "mCurAdj", desiredAdj)
-        true
+        setIntField(stateOwner, "mCurAdj", desiredAdj)
     }.getOrDefault(false)
 
     fun activeRecordMappings(record: Any): ActiveRecordMappings {
         return runCatching {
             val processName = processName(record)
-            val uid = XposedHelpers.getIntField(record, "uid")
-            val pid = XposedHelpers.getIntField(record, "mPid")
-            val service = XposedHelpers.getObjectField(record, "mService")
+            val uid = getIntField(record, "uid") ?: return@runCatching ActiveRecordMappings(processName, false, false)
+            val pid = getIntField(record, "mPid") ?: return@runCatching ActiveRecordMappings(processName, false, false)
+            val service = getObjectField(record, "mService")
             if (processName == null || pid <= 0 || service == null) {
                 return@runCatching ActiveRecordMappings(processName, false, false)
             }
@@ -52,7 +51,7 @@ class KeepAlivePlatformAdapter(
     }
 
     fun processName(record: Any): String? = runCatching {
-        XposedHelpers.getObjectField(record, "processName") as? String
+        getObjectField(record, "processName") as? String
     }.getOrNull()
 
     private fun currentRecordByName(service: Any, processName: String, uid: Int): Any? {
@@ -67,7 +66,7 @@ class KeepAlivePlatformAdapter(
     }
 
     private fun currentRecordByPid(service: Any, pid: Int): Any? {
-        val pidMap = XposedHelpers.getObjectField(service, "mPidsSelfLocked") ?: return null
+        val pidMap = getObjectField(service, "mPidsSelfLocked") ?: return null
         val getMethod = pidMap.javaClass.declaredMethods.singleOrNull {
             it.name == "get" && it.parameterTypes.contentEquals(arrayOf(Int::class.javaPrimitiveType))
         } ?: return null
@@ -77,5 +76,34 @@ class KeepAlivePlatformAdapter(
                 getMethod.invoke(pidMap, pid)
             }.getOrNull()
         }
+    }
+
+    private fun findField(clazz: Class<*>, name: String): Field? {
+        var current: Class<*>? = clazz
+        while (current != null) {
+            val field = runCatching { current.getDeclaredField(name) }.getOrNull()
+            if (field != null) {
+                field.isAccessible = true
+                return field
+            }
+            current = current.superclass
+        }
+        return null
+    }
+
+    private fun getObjectField(target: Any, name: String): Any? {
+        val field = findField(target.javaClass, name) ?: return null
+        return field.get(target)
+    }
+
+    private fun getIntField(target: Any, name: String): Int? {
+        val field = findField(target.javaClass, name) ?: return null
+        return field.getInt(target)
+    }
+
+    private fun setIntField(target: Any, name: String, value: Int): Boolean {
+        val field = findField(target.javaClass, name) ?: return false
+        field.setInt(target, value)
+        return true
     }
 }

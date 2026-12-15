@@ -298,7 +298,7 @@ class _KeepAliveScreenState extends State<KeepAliveScreen> with WidgetsBindingOb
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
             child: Text(
               active
-                  ? 'LSPosed 模块已生效。基于精确方法描述符挂载至 system_server，支持以下独立开关控制：'
+                  ? 'LSPosed 模块已生效（LibXposed API 102）。基于精确方法描述符挂载至 system_server，支持以下独立开关控制：'
                   : '如需启用系统级防杀能力，请在 LSPosed 管理器中启用【Traccar Client】模块，并将作用域勾选为【系统框架 (android)】后重启。',
               style: Theme.of(context).textTheme.bodySmall,
             ),
