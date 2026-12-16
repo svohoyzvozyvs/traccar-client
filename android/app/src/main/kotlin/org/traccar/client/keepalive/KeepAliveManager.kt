@@ -33,6 +33,7 @@ object KeepAliveManager {
     const val KEY_XPOSED_OOM_ADJ = TraccarXposedEntry.KEY_XPOSED_OOM_ADJ
     const val KEY_XPOSED_ANTI_KILL = TraccarXposedEntry.KEY_XPOSED_ANTI_KILL
     const val KEY_XPOSED_STANDBY_BYPASS = TraccarXposedEntry.KEY_XPOSED_STANDBY_BYPASS
+    const val KEY_XPOSED_ANTI_FREEZE = TraccarXposedEntry.KEY_XPOSED_ANTI_FREEZE
 
     private val managerScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var accessibilityGuardJob: Job? = null
@@ -49,6 +50,7 @@ object KeepAliveManager {
                 oomAdj = prefs.getBoolean(KEY_XPOSED_OOM_ADJ, true),
                 antiKill = prefs.getBoolean(KEY_XPOSED_ANTI_KILL, true),
                 standbyBypass = prefs.getBoolean(KEY_XPOSED_STANDBY_BYPASS, true),
+                antiFreeze = prefs.getBoolean(KEY_XPOSED_ANTI_FREEZE, true),
                 targetService = boundService,
             )
         }
@@ -59,9 +61,10 @@ object KeepAliveManager {
         oomAdj: Boolean,
         antiKill: Boolean,
         standbyBypass: Boolean,
+        antiFreeze: Boolean,
     ) {
         ensureXposedServiceRegistered(context)
-        XposedState.syncRemotePrefs(oomAdj, antiKill, standbyBypass)
+        XposedState.syncRemotePrefs(oomAdj, antiKill, standbyBypass, antiFreeze)
     }
 
     fun isRootOomLockEnabled(context: Context): Boolean {
@@ -84,6 +87,7 @@ object KeepAliveManager {
             oomAdj = prefs.getBoolean(KEY_XPOSED_OOM_ADJ, true),
             antiKill = prefs.getBoolean(KEY_XPOSED_ANTI_KILL, true),
             standbyBypass = prefs.getBoolean(KEY_XPOSED_STANDBY_BYPASS, true),
+            antiFreeze = prefs.getBoolean(KEY_XPOSED_ANTI_FREEZE, true),
         )
 
         val hasRoot = if (oomLock || watchdog || accessibility) RootShellExecutor.canUseRoot() else false
@@ -93,7 +97,14 @@ object KeepAliveManager {
         }
 
         if (watchdog && hasRoot) {
-            if (!RootShellExecutor.isWatchdogRunning(context.packageName)) {
+            val running = RootShellExecutor.isWatchdogRunning(context.packageName)
+            val upToDate = RootShellExecutor.isWatchdogScriptUpToDate(
+                context = context,
+                packageName = context.packageName,
+                guardAccessibility = accessibility,
+                lockOom = oomLock,
+            )
+            if (!running || !upToDate) {
                 RootShellExecutor.startWatchdog(
                     context = context,
                     packageName = context.packageName,
@@ -184,6 +195,7 @@ object KeepAliveManager {
             "xposedOomAdjConfigured" to prefs.getBoolean(KEY_XPOSED_OOM_ADJ, true),
             "xposedAntiKillConfigured" to prefs.getBoolean(KEY_XPOSED_ANTI_KILL, true),
             "xposedStandbyBypassConfigured" to prefs.getBoolean(KEY_XPOSED_STANDBY_BYPASS, true),
+            "xposedAntiFreezeConfigured" to prefs.getBoolean(KEY_XPOSED_ANTI_FREEZE, true),
         )
     }
 
@@ -200,6 +212,7 @@ object KeepAliveManager {
         var xposedOomAdj = prefs.getBoolean(KEY_XPOSED_OOM_ADJ, true)
         var xposedAntiKill = prefs.getBoolean(KEY_XPOSED_ANTI_KILL, true)
         var xposedStandbyBypass = prefs.getBoolean(KEY_XPOSED_STANDBY_BYPASS, true)
+        var xposedAntiFreeze = prefs.getBoolean(KEY_XPOSED_ANTI_FREEZE, true)
         var watchdogConfigChanged = false
         var xposedConfigChanged = false
 
@@ -255,10 +268,16 @@ object KeepAliveManager {
             xposedConfigChanged = true
         }
 
+        if (settings.containsKey("xposedAntiFreeze")) {
+            xposedAntiFreeze = settings["xposedAntiFreeze"] as? Boolean ?: true
+            editor.putBoolean(KEY_XPOSED_ANTI_FREEZE, xposedAntiFreeze)
+            xposedConfigChanged = true
+        }
+
         editor.apply()
 
         if (xposedConfigChanged) {
-            syncXposedPrefs(context, xposedOomAdj, xposedAntiKill, xposedStandbyBypass)
+            syncXposedPrefs(context, xposedOomAdj, xposedAntiKill, xposedStandbyBypass, xposedAntiFreeze)
         }
 
         if (watchdogConfigChanged) {

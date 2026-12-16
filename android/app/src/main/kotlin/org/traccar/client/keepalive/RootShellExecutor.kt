@@ -127,35 +127,78 @@ object RootShellExecutor {
             "am set-inactive $packageName false",
         )
         val ok = runCommands(commands, timeoutSec = 10)
+        unfreezePackage(packageName)
         Log.i(TAG, "injectWhitelists completed: allSucceeded=$ok")
         return ok
     }
 
     /**
-     * 启动独立的 Root 看门狗守护脚本 (Detached nohup 运行)。
-     * - 按配置守护无障碍服务（冒号精确边界匹配，避免子串误判）
-     * - 按配置定时补锁 OOM Score (-1000)
-     * - 进程退出或被强停时先解除 STOPPED 状态再唤醒服务（参考 SystemResurrectionCoordinator）
+     * 立即检查并解除目标应用所属 cgroup v2（包含父 UID cgroup 与子 PID cgroup）的内核冻结态。
      */
-    fun startWatchdog(
-        context: Context,
+    fun unfreezePackage(packageName: String): Boolean {
+        val cmd = """
+            APP_PID=$(pidof $packageName)
+            [ -z "${'$'}APP_PID" ] && exit 0
+            for p in ${'$'}APP_PID; do
+                while IFS=: read -r hid ctrl cgpath; do
+                    if [ "${'$'}hid" = "0" ] && [ -n "${'$'}cgpath" ] && [ "${'$'}cgpath" != "/" ]; then
+                        PID_CG="/sys/fs/cgroup${'$'}cgpath"
+                        UID_CG="${'$'}{PID_CG%/*}"
+                        if [ -n "${'$'}UID_CG" ] && [ "${'$'}UID_CG" != "/sys/fs/cgroup" ] && [ "${'$'}UID_CG" != "/sys/fs/cgroup/apps" ]; then
+                            [ -f "${'$'}UID_CG/cgroup.freeze" ] && echo 0 > "${'$'}UID_CG/cgroup.freeze" 2>/dev/null
+                        fi
+                        [ -f "${'$'}PID_CG/cgroup.freeze" ] && echo 0 > "${'$'}PID_CG/cgroup.freeze" 2>/dev/null
+                    fi
+                done < "/proc/${'$'}p/cgroup"
+            done
+        """.trimIndent()
+        val res = run(cmd, timeoutSec = 5)
+        Log.i(TAG, "unfreezePackage($packageName): success=${res.success}")
+        return res.success
+    }
+
+    /**
+     * 构造独立 Root 看门狗脚本内容（包含 cgroup v2 自动解冻、OOM -1000 锁与强停拉起）。
+     */
+    internal fun buildWatchdogScript(
         packageName: String,
         intervalSeconds: Int = 30,
         guardAccessibility: Boolean = false,
         lockOom: Boolean = false,
-    ): Boolean {
-        stopWatchdog(packageName)
-
-        val watchdogFile = File(context.filesDir, "traccar_watchdog.sh")
+    ): String {
         val serviceComponent = "$packageName/org.traccar.client.keepalive.TraccarAccessibilityService"
         val shortComponent = "$packageName/.keepalive.TraccarAccessibilityService"
         val guardA11yFlag = if (guardAccessibility) "1" else "0"
         val lockOomFlag = if (lockOom) "1" else "0"
 
-        val scriptContent = """
+        return """
             #!/system/bin/sh
+            # WATCHDOG_VERSION=2
             GUARD_A11Y=$guardA11yFlag
             LOCK_OOM=$lockOomFlag
+
+            unfreeze_cgroup() {
+                CG_DIR="${'$'}1"
+                [ -z "${'$'}CG_DIR" ] && return 1
+                FREEZE_FILE="${'$'}CG_DIR/cgroup.freeze"
+                EVENTS_FILE="${'$'}CG_DIR/cgroup.events"
+                NEED_UNFREEZE=0
+                if [ -f "${'$'}FREEZE_FILE" ]; then
+                    CUR=$(cat "${'$'}FREEZE_FILE" 2>/dev/null)
+                    [ "${'$'}CUR" = "1" ] && NEED_UNFREEZE=1
+                fi
+                if [ "${'$'}NEED_UNFREEZE" = "0" ] && [ -f "${'$'}EVENTS_FILE" ]; then
+                    if grep -q '^frozen 1${'$'}' "${'$'}EVENTS_FILE" 2>/dev/null; then
+                        NEED_UNFREEZE=1
+                    fi
+                fi
+                if [ "${'$'}NEED_UNFREEZE" = "1" ] && [ -f "${'$'}FREEZE_FILE" ]; then
+                    echo 0 > "${'$'}FREEZE_FILE" 2>/dev/null
+                    return 0
+                fi
+                return 1
+            }
+
             while true; do
                 if [ "${'$'}GUARD_A11Y" = "1" ]; then
                     SERVICES=$(settings get secure enabled_accessibility_services)
@@ -179,14 +222,77 @@ object RootShellExecutor {
                     cmd package set-stopped-state --user 0 $packageName false > /dev/null 2>&1
                     am start-foreground-service -n $packageName/.keepalive.KeepAliveWakeupService --es source watchdog > /dev/null 2>&1
                     am start -n $packageName/org.traccar.client.MainActivity --ez autostart true > /dev/null 2>&1
-                elif [ "${'$'}LOCK_OOM" = "1" ]; then
+                else
+                    WAS_FROZEN=0
                     for p in ${'$'}APP_PID; do
-                        echo -1000 > /proc/${'$'}p/oom_score_adj 2>/dev/null
+                        if [ -r "/proc/${'$'}p/cgroup" ]; then
+                            while IFS=: read -r _hid _ctrl _cgpath; do
+                                if [ "${'$'}_hid" = "0" ] && [ -n "${'$'}_cgpath" ] && [ "${'$'}_cgpath" != "/" ]; then
+                                    PID_CG="/sys/fs/cgroup${'$'}_cgpath"
+                                    UID_CG="${'$'}{PID_CG%/*}"
+                                    if [ -n "${'$'}UID_CG" ] && [ "${'$'}UID_CG" != "/sys/fs/cgroup" ] && [ "${'$'}UID_CG" != "/sys/fs/cgroup/apps" ]; then
+                                        if unfreeze_cgroup "${'$'}UID_CG"; then
+                                            WAS_FROZEN=1
+                                        fi
+                                    fi
+                                    if unfreeze_cgroup "${'$'}PID_CG"; then
+                                        WAS_FROZEN=1
+                                    fi
+                                fi
+                            done < "/proc/${'$'}p/cgroup"
+                        fi
+                        if [ "${'$'}LOCK_OOM" = "1" ]; then
+                            echo -1000 > /proc/${'$'}p/oom_score_adj 2>/dev/null
+                        fi
                     done
+                    if [ "${'$'}WAS_FROZEN" = "1" ]; then
+                        am start-foreground-service -n $packageName/.keepalive.KeepAliveWakeupService --es source unfreeze > /dev/null 2>&1
+                    fi
                 fi
                 sleep $intervalSeconds
             done
         """.trimIndent()
+    }
+
+    /**
+     * 检查磁盘上的看门狗脚本是否与当前版本和配置一致。
+     */
+    fun isWatchdogScriptUpToDate(
+        context: Context,
+        packageName: String,
+        intervalSeconds: Int = 30,
+        guardAccessibility: Boolean = false,
+        lockOom: Boolean = false,
+    ): Boolean {
+        val watchdogFile = File(context.filesDir, "traccar_watchdog.sh")
+        if (!watchdogFile.exists()) return false
+        val expected = buildWatchdogScript(packageName, intervalSeconds, guardAccessibility, lockOom)
+        return runCatching { watchdogFile.readText() == expected }.getOrDefault(false)
+    }
+
+    /**
+     * 启动独立的 Root 看门狗守护脚本 (Detached nohup 运行)。
+     * - 按配置守护无障碍服务（冒号精确边界匹配，避免子串误判）
+     * - 自动巡检并解除 cgroup v2（含 ColorOS HANS / AOSP Freezer）内核冻结态
+     * - 按配置定时补锁 OOM Score (-1000)
+     * - 进程退出或被强停时先解除 STOPPED 状态再唤醒服务（参考 SystemResurrectionCoordinator）
+     */
+    fun startWatchdog(
+        context: Context,
+        packageName: String,
+        intervalSeconds: Int = 30,
+        guardAccessibility: Boolean = false,
+        lockOom: Boolean = false,
+    ): Boolean {
+        stopWatchdog(packageName)
+
+        val watchdogFile = File(context.filesDir, "traccar_watchdog.sh")
+        val scriptContent = buildWatchdogScript(
+            packageName = packageName,
+            intervalSeconds = intervalSeconds,
+            guardAccessibility = guardAccessibility,
+            lockOom = lockOom,
+        )
 
         try {
             watchdogFile.writeText(scriptContent)

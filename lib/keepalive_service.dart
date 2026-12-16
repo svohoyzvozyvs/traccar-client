@@ -16,6 +16,7 @@ class KeepAliveStatus {
   final bool xposedOomAdjConfigured;
   final bool xposedAntiKillConfigured;
   final bool xposedStandbyBypassConfigured;
+  final bool xposedAntiFreezeConfigured;
 
   KeepAliveStatus({
     this.hasRoot = false,
@@ -31,6 +32,7 @@ class KeepAliveStatus {
     this.xposedOomAdjConfigured = true,
     this.xposedAntiKillConfigured = true,
     this.xposedStandbyBypassConfigured = true,
+    this.xposedAntiFreezeConfigured = true,
   });
 
   factory KeepAliveStatus.fromMap(Map<dynamic, dynamic> map) {
@@ -48,6 +50,7 @@ class KeepAliveStatus {
       xposedOomAdjConfigured: map['xposedOomAdjConfigured'] != false,
       xposedAntiKillConfigured: map['xposedAntiKillConfigured'] != false,
       xposedStandbyBypassConfigured: map['xposedStandbyBypassConfigured'] != false,
+      xposedAntiFreezeConfigured: map['xposedAntiFreezeConfigured'] != false,
     );
   }
 }
@@ -79,6 +82,7 @@ class KeepAliveService {
     bool? xposedOomAdj,
     bool? xposedAntiKill,
     bool? xposedStandbyBypass,
+    bool? xposedAntiFreeze,
   }) async {
     if (!isSupported) return KeepAliveStatus();
     final args = <String, dynamic>{};
@@ -89,6 +93,7 @@ class KeepAliveService {
     if (xposedOomAdj != null) args['xposedOomAdj'] = xposedOomAdj;
     if (xposedAntiKill != null) args['xposedAntiKill'] = xposedAntiKill;
     if (xposedStandbyBypass != null) args['xposedStandbyBypass'] = xposedStandbyBypass;
+    if (xposedAntiFreeze != null) args['xposedAntiFreeze'] = xposedAntiFreeze;
 
     try {
       final res = await _channel.invokeMethod<Map<dynamic, dynamic>>('applySettings', args);

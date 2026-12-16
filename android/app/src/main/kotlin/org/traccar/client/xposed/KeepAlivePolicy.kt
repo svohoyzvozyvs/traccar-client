@@ -9,6 +9,7 @@ data class KeepAliveFlags(
     val oomAdj: Boolean = false,
     val antiKill: Boolean = false,
     val standbyBypass: Boolean = false,
+    val antiFreeze: Boolean = false,
 )
 
 /** Hook capabilities installed inside system_server. */
@@ -30,6 +31,15 @@ enum class KeepAliveCapability {
 
     /** Keep the target out of forced idle state. */
     STANDBY_FORCE_IDLE,
+
+    /** Suppress AOSP CachedAppOptimizer cgroup freezing for the target. */
+    CACHED_FREEZE_GUARD,
+
+    /** Suppress ColorOS HANS HansCGroup freezing for the target. */
+    HANS_FREEZE_GUARD,
+
+    /** Report the target as important to ColorOS OplusHansImportance. */
+    HANS_IMPORTANCE_GUARD,
 }
 
 /**
@@ -122,4 +132,12 @@ object KeepAlivePolicy {
         evenPersistent == false &&
         setRemoved == false &&
         uninstalling == false
+
+    /** True when freezing of [packageName] (AOSP CachedAppOptimizer or OEM HANS) should be suppressed. */
+    fun shouldSuppressFreeze(
+        enabled: Boolean,
+        target: Boolean,
+        targetPackage: String,
+        packageName: String?,
+    ): Boolean = enabled && target && packageName == targetPackage
 }

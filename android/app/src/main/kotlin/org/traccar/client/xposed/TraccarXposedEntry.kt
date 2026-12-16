@@ -56,6 +56,7 @@ class TraccarXposedEntry : XposedModule {
         const val KEY_XPOSED_OOM_ADJ = "xposed_oom_adj"
         const val KEY_XPOSED_ANTI_KILL = "xposed_anti_kill"
         const val KEY_XPOSED_STANDBY_BYPASS = "xposed_standby_bypass"
+        const val KEY_XPOSED_ANTI_FREEZE = "xposed_anti_freeze"
 
         private const val LOG_INTERVAL_MS = 60_000L
 
@@ -140,6 +141,7 @@ class TraccarXposedEntry : XposedModule {
                 oomAdj = true,
                 antiKill = true,
                 standbyBypass = true,
+                antiFreeze = true,
             )
         }
         return runCatching {
@@ -148,10 +150,11 @@ class TraccarXposedEntry : XposedModule {
                 oomAdj = prefs.getBoolean(KEY_XPOSED_OOM_ADJ, true),
                 antiKill = prefs.getBoolean(KEY_XPOSED_ANTI_KILL, true),
                 standbyBypass = prefs.getBoolean(KEY_XPOSED_STANDBY_BYPASS, true),
+                antiFreeze = prefs.getBoolean(KEY_XPOSED_ANTI_FREEZE, true),
             )
         }.getOrElse { error ->
             logRateLimited("prefs_read_err", "remote prefs read fallback: ${error.message}")
-            KeepAliveFlags(ready = true, oomAdj = true, antiKill = true, standbyBypass = true)
+            KeepAliveFlags(ready = true, oomAdj = true, antiKill = true, standbyBypass = true, antiFreeze = true)
         }
     }
 
@@ -173,6 +176,8 @@ class TraccarXposedEntry : XposedModule {
         hookPackageKill(classLoader)
         hookKillBackgroundProcessesFallback(classLoader)
         hookAppStandbyController(classLoader)
+        hookCachedAppFreeze(classLoader)
+        hookColorOsHansFreeze(classLoader)
     }
 
     // ── OomAdjuster ──────────────────────────────────────────────────────────
@@ -387,6 +392,147 @@ class TraccarXposedEntry : XposedModule {
                 }
             }
             chain.proceed()
+        }
+    }
+
+    // ── Anti-Freeze (AOSP CachedAppOptimizer + ColorOS HANS) ────────────────
+
+    private fun hookCachedAppFreeze(classLoader: ClassLoader) {
+        runCatching {
+            val owner = Class.forName("com.android.server.am.CachedAppOptimizer", false, classLoader)
+            val resolved = resolveTarget(
+                KeepAliveCapability.CACHED_FREEZE_GUARD,
+                owner,
+                KeepAliveHookTargets.cachedAppFreeze,
+            ) ?: return
+            val processIndex = requireNotNull(resolved.target.packageIndex)
+            installHook("traccar:cached_freeze_guard", resolved.method) { chain ->
+                val record = chain.args.getOrNull(processIndex)
+                val flags = currentFlags()
+                if (record != null) {
+                    val procName = platform.processName(record)
+                    if (
+                        KeepAlivePolicy.shouldSuppressFreeze(
+                            enabled = flags.ready,
+                            target = flags.antiFreeze,
+                            targetPackage = TARGET_PACKAGE,
+                            packageName = procName,
+                        )
+                    ) {
+                        logRateLimited(
+                            "cached_freeze_guard",
+                            "suppressed AOSP CachedAppOptimizer freeze for $TARGET_PACKAGE",
+                        )
+                        return@installHook null
+                    }
+                }
+                chain.proceed()
+            }
+        }.onFailure {
+            logWarn("CachedAppOptimizer freeze hook skipped: ${it.message}")
+        }
+    }
+
+    private fun hookColorOsHansFreeze(classLoader: ClassLoader) {
+        // ColorOS HANS classes exist only on ColorOS / OxygenOS / RealmeUI devices; skip silently elsewhere.
+        runCatching {
+            val hansCgroup = runCatching {
+                Class.forName(KeepAliveHookTargets.HANS_CGROUP, false, classLoader)
+            }.getOrNull()
+            if (hansCgroup != null) {
+                resolveTarget(
+                    KeepAliveCapability.HANS_FREEZE_GUARD,
+                    hansCgroup,
+                    KeepAliveHookTargets.hansCgroupFreezeByPkg,
+                )?.let { resolved ->
+                    val pkgIdx = requireNotNull(resolved.target.packageIndex)
+                    installHook("traccar:hans_cgroup_freeze_pkg", resolved.method) { chain ->
+                        val hansPkg = chain.args.getOrNull(pkgIdx)
+                        val flags = currentFlags()
+                        if (hansPkg != null) {
+                            val pkgName = platform.hansPackageName(hansPkg)
+                            if (
+                                KeepAlivePolicy.shouldSuppressFreeze(
+                                    enabled = flags.ready,
+                                    target = flags.antiFreeze,
+                                    targetPackage = TARGET_PACKAGE,
+                                    packageName = pkgName,
+                                )
+                            ) {
+                                logRateLimited(
+                                    "hans_freeze_pkg",
+                                    "suppressed ColorOS HansCGroup freeze for $TARGET_PACKAGE",
+                                )
+                                return@installHook false
+                            }
+                        }
+                        chain.proceed()
+                    }
+                }
+
+                resolveTarget(
+                    KeepAliveCapability.HANS_FREEZE_GUARD,
+                    hansCgroup,
+                    KeepAliveHookTargets.hansCgroupFreezeByName,
+                )?.let { resolved ->
+                    val pkgIdx = requireNotNull(resolved.target.packageIndex)
+                    installHook("traccar:hans_cgroup_freeze_name", resolved.method) { chain ->
+                        val pkgName = chain.args.getOrNull(pkgIdx) as? String
+                        val flags = currentFlags()
+                        if (
+                            KeepAlivePolicy.shouldSuppressFreeze(
+                                enabled = flags.ready,
+                                target = flags.antiFreeze,
+                                targetPackage = TARGET_PACKAGE,
+                                packageName = pkgName,
+                            )
+                        ) {
+                            logRateLimited(
+                                "hans_freeze_name",
+                                "suppressed ColorOS HansCGroup freeze (by name) for $TARGET_PACKAGE",
+                            )
+                            return@installHook false
+                        }
+                        chain.proceed()
+                    }
+                }
+            }
+        }.onFailure {
+            logWarn("ColorOS HansCGroup hook skipped: ${it.message}")
+        }
+
+        runCatching {
+            val hansImportance = runCatching {
+                Class.forName(KeepAliveHookTargets.HANS_IMPORTANCE, false, classLoader)
+            }.getOrNull() ?: return
+            KeepAliveHookTargets.hansImportance.forEachIndexed { idx, target ->
+                val resolved = resolveTarget(target.capability, hansImportance, listOf(target)) ?: return@forEachIndexed
+                val pkgIdx = requireNotNull(resolved.target.packageIndex)
+                installHook("traccar:hans_importance_$idx", resolved.method) { chain ->
+                    val hansPkg = chain.args.getOrNull(pkgIdx)
+                    val flags = currentFlags()
+                    if (hansPkg != null) {
+                        val pkgName = platform.hansPackageName(hansPkg)
+                        if (
+                            KeepAlivePolicy.shouldSuppressFreeze(
+                                enabled = flags.ready,
+                                target = flags.antiFreeze,
+                                targetPackage = TARGET_PACKAGE,
+                                packageName = pkgName,
+                            )
+                        ) {
+                            logRateLimited(
+                                "hans_importance",
+                                "marked $TARGET_PACKAGE important in ColorOS OplusHansImportance",
+                            )
+                            return@installHook true
+                        }
+                    }
+                    chain.proceed()
+                }
+            }
+        }.onFailure {
+            logWarn("ColorOS OplusHansImportance hook skipped: ${it.message}")
         }
     }
 

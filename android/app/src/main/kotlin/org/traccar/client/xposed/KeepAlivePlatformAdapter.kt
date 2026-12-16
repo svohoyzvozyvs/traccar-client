@@ -54,6 +54,14 @@ class KeepAlivePlatformAdapter(
         getObjectField(record, "processName") as? String
     }.getOrNull()
 
+    /** Reads the package name from a ColorOS OplusHansPackage instance safely. */
+    fun hansPackageName(hansPkg: Any): String? = runCatching {
+        (getObjectField(hansPkg, "pkgName") as? String)?.takeIf { it.isNotBlank() }
+            ?: hansPkg.javaClass.methods
+                .firstOrNull { it.name == "getPkgName" && it.parameterTypes.isEmpty() }
+                ?.invoke(hansPkg) as? String
+    }.getOrNull()
+
     private fun currentRecordByName(service: Any, processName: String, uid: Int): Any? {
         val method = service.javaClass.declaredMethods.singleOrNull {
             it.name == "getProcessRecordLocked" &&

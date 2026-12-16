@@ -248,7 +248,7 @@ class _KeepAliveScreenState extends State<KeepAliveScreen> with WidgetsBindingOb
             SwitchListTile(
               title: const Text('独立 Root 看门狗守护进程'),
               subtitle: Text(
-                '在后台运行脱离前台的独立 Shell 守护脚本：遭遇意外退出或强停时自动解除 STOPPED 状态并拉起进程，按需定时补锁 OOM 与守护无障碍。\n看门狗当前状态: ${_status.isWatchdogRunning ? '运行中 (已防护)' : '未运行'}',
+                '在后台运行脱离前台的独立 Shell 守护脚本：遭遇意外退出或强停时自动解除 STOPPED 状态并拉起进程，定期巡检并解除 cgroup v2 内核冻结态，按需定时补锁 OOM 与守护无障碍。\n看门狗当前状态: ${_status.isWatchdogRunning ? '运行中 (已防护)' : '未运行'}',
               ),
               value: _status.rootWatchdogConfigured,
               onChanged: (bool val) async {
@@ -338,6 +338,19 @@ class _KeepAliveScreenState extends State<KeepAliveScreen> with WidgetsBindingOb
             onChanged: active
                 ? (bool val) async {
                     await KeepAliveService.applySettings(xposedStandbyBypass: val);
+                    _refreshStatus();
+                  }
+                : null,
+          ),
+          SwitchListTile(
+            title: const Text('系统墓碑与 cgroup 防冻结钩子'),
+            subtitle: const Text(
+              '拦截 AOSP CachedAppOptimizer 与 ColorOS HANS（HansCGroup / OplusHansImportance）对本应用进程和 UID 的后台冻结。',
+            ),
+            value: _status.xposedAntiFreezeConfigured && active,
+            onChanged: active
+                ? (bool val) async {
+                    await KeepAliveService.applySettings(xposedAntiFreeze: val);
                     _refreshStatus();
                   }
                 : null,

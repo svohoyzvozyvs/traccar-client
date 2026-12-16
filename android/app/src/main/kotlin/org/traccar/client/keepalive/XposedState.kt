@@ -86,6 +86,7 @@ object XposedState {
         oomAdj: Boolean,
         antiKill: Boolean,
         standbyBypass: Boolean,
+        antiFreeze: Boolean = true,
         targetService: XposedService? = service,
     ): Boolean {
         val active = targetService ?: return false
@@ -95,6 +96,7 @@ object XposedState {
                 .putBoolean(TraccarXposedEntry.KEY_XPOSED_OOM_ADJ, oomAdj)
                 .putBoolean(TraccarXposedEntry.KEY_XPOSED_ANTI_KILL, antiKill)
                 .putBoolean(TraccarXposedEntry.KEY_XPOSED_STANDBY_BYPASS, standbyBypass)
+                .putBoolean(TraccarXposedEntry.KEY_XPOSED_ANTI_FREEZE, antiFreeze)
                 .apply()
             true
         }.onFailure { error ->
